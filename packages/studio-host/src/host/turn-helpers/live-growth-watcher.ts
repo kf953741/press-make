@@ -65,7 +65,12 @@ const CODE_WRITE_TOOL_RE = /^(?:write(?:_file|_to_file)?|create_file|write_file_
 const ASYNC_MEDIA_TOOL_RE = /^(?:generate_image|choose_imagegen|pressmake_(?:generate_image|generate_ui_skin|generate_3d_model|resume_media_operation|generate_sfx|generate_music|generate_tts))$/i;
 const LOCAL_ASSET_WRITE_TOOL_RE = /^pressmake_(?:tuning|update_tuning_config|update_design_constraints|apply_art_recipe|library_use|library_import|image_process|generate_3d_prop|generate_kitbash|materialize_art_kit|process_3d_actor|blend_to_glb|generate_audio)$/i;
 const UNIFIED_ASYNC_ASSET_ACTIONS = new Set(["generate_3d_model", "generate_image", "generate_ui_skin", "resume_media"]);
-const UNIFIED_READONLY_ASSET_ACTIONS = new Set(["library_search", "check_pixel_art", "inspect_glb"]);
+const UNIFIED_READONLY_ASSET_ACTIONS = new Set([
+  "library_search",
+  "search_pbr_materials",
+  "check_pixel_art",
+  "inspect_glb",
+]);
 const UNIFIED_ASYNC_AUDIO_ACTIONS = new Set(["sfx", "music", "tts"]);
 const UNCOORDINATED_WRITE_TOOL_RE = /^(?:bash|shell|exec_command|command_?execution|run_?command|terminal)$/i;
 

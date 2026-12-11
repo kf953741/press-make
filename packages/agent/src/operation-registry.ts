@@ -2,6 +2,11 @@ import { KITBASH_RECIPES } from "@pressmake/core";
 import { Errors } from "typebox/schema";
 import {
   ACTOR_BUDGET_TIERS,
+  AMBIENTCG_ASSET_TYPES,
+  AMBIENTCG_FORMATS,
+  AMBIENTCG_MAX_LIMIT,
+  AMBIENTCG_RESOLUTIONS,
+  AMBIENTCG_SORT_MODES,
   GLB_RUNTIME_PROFILES,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   MediaOperationKindSchema,
@@ -10,6 +15,7 @@ import {
   ViewportIdSchema,
   formatAudioOrMediaEnumHint,
   formatGenerate3dModelSchemaHint,
+  formatPbrMaterialSchemaHint,
   type CreatorToolSurface,
   type EditImpactScope,
 } from "@pressmake/protocol";
@@ -352,6 +358,12 @@ function formatOperationValidationHint(
         });
       }
       return null;
+    case "asset.search_pbr_materials":
+    case "asset.fetch_pbr_material":
+      return formatPbrMaterialSchemaHint({
+        operation: invocation.operationId,
+        ...(fieldPath ? { fieldPath } : {}),
+      });
     case "audio.procedural":
     case "audio.sfx":
     case "audio.music":
@@ -1347,6 +1359,68 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
     resultSchema: makeResultSchema("JSON list of matching verified workspace and local library asset entries."),
   },
   {
+    operationId: "asset.search_pbr_materials",
+    unifiedTool: "pressmake_asset",
+    action: "search_pbr_materials",
+    permission: "read_only",
+    readOnly: true,
+    allowedInModes: ["execute", "plan"],
+    engineConstraint: "all",
+    impactScope: "read_only",
+    idempotent: true,
+    longRunning: false,
+    description: "Search free CC0-1.0 ambientCG PBR materials and HDRIs by keyword, IDs, or type.",
+    unifiedActionDoc:
+      "`search_pbr_materials` (search free CC0-1.0 ambientCG PBR textures & HDRIs by query/ids/type/sort/limit)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          minLength: 1,
+          maxLength: 160,
+          description: "search_pbr_materials: keyword filter (e.g. 'asphalt', 'grass', 'snow', 'wood', 'brick', 'metal', 'sunset').",
+        },
+        ids: {
+          type: "array",
+          minItems: 1,
+          maxItems: AMBIENTCG_MAX_LIMIT,
+          items: { type: "string", minLength: 1, maxLength: 80 },
+          description: "search_pbr_materials: optional specific ambientCG asset IDs (e.g. ['Asphalt033']).",
+        },
+        type: {
+          type: "string",
+          enum: [...AMBIENTCG_ASSET_TYPES],
+          description: "search_pbr_materials: asset type (material|hdri|decal|terrain; default 'material' unless ids is set).",
+        },
+        sort: {
+          type: "string",
+          enum: [...AMBIENTCG_SORT_MODES],
+          description: "search_pbr_materials: sort order (popular|downloads|latest|oldest|alphabet; default 'popular').",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: AMBIENTCG_MAX_LIMIT,
+          description: `search_pbr_materials: max results to return (1..${AMBIENTCG_MAX_LIMIT}, default 8).`,
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          maximum: 1000,
+          description: "search_pbr_materials: pagination offset (>= 0).",
+        },
+      },
+    },
+    resultSchema: makeResultSchema(
+      "JSON search result of free CC0-1.0 ambientCG PBR materials/HDRIs with IDs, tags, maps, and download sizes.",
+      {
+        totalResults: { type: "integer" },
+        count: { type: "integer" },
+      },
+    ),
+  },
+  {
     operationId: "asset.check_pixel_art",
     unifiedTool: "pressmake_asset",
     action: "check_pixel_art",
@@ -1458,6 +1532,76 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
       required: ["assetId", "targetPath"],
     },
     resultSchema: makeResultSchema("JSON receipt of imported cross-project asset path, hash, and attribution."),
+  },
+  {
+    operationId: "asset.fetch_pbr_material",
+    unifiedTool: "pressmake_asset",
+    action: "fetch_pbr_material",
+    permission: "workspace_write",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "all",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: true,
+    description:
+      "Download (or reuse local cache for) a free CC0-1.0 ambientCG PBR material or HDRI into assets/, prioritizing OpenGL NormalGL maps and registering src/assets.manifest.json.",
+    unifiedActionDoc:
+      "`fetch_pbr_material` (fetch/cache free CC0-1.0 ambientCG PBR material or HDRI into assets/ with NormalGL, material.json, and assets.manifest.json registration)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        assetId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+          description: "fetch_pbr_material: ambientCG asset ID from search_pbr_materials (e.g. 'Asphalt033' or 'EveningSkyHDRI049B').",
+        },
+        resolution: {
+          type: "string",
+          enum: [...AMBIENTCG_RESOLUTIONS],
+          description: "fetch_pbr_material: texture resolution ('1K' default, or '2K'; capped at 2048px budget).",
+        },
+        format: {
+          type: "string",
+          enum: [...AMBIENTCG_FORMATS],
+          description: "fetch_pbr_material: preferred texture/HDRI format ('JPG' default for materials, 'PNG', or 'EXR'/'HDR' for HDRIs).",
+        },
+        outputDir: {
+          type: "string",
+          minLength: 1,
+          maxLength: 240,
+          description:
+            "fetch_pbr_material: optional workspace-relative directory strictly under assets/ (default: 'assets/textures/ambientcg/<assetId>' or 'assets/hdri/ambientcg/<assetId>').",
+        },
+        updateManifest: {
+          type: "boolean",
+          description: "fetch_pbr_material: upsert CC0-1.0 slots with SHA-256 adoptedHash into src/assets.manifest.json (default: true).",
+        },
+        writeCredits: {
+          type: "boolean",
+          description: "fetch_pbr_material: record CC0-1.0 attribution in CREDITS.md (default: true).",
+        },
+        slotPrefix: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          description: "fetch_pbr_material: optional manifest slotId prefix (default: 'ambientcg-<assetId>').",
+        },
+      },
+      required: ["assetId"],
+    },
+    resultSchema: makeResultSchema(
+      "JSON receipt of materialized CC0-1.0 PBR/HDRI maps, material.json path, cacheHit status, SHA-256 digests, and manifest registration.",
+      {
+        assetId: { type: "string" },
+        cacheHit: { type: "boolean" },
+        normalConvention: { type: "string", enum: ["OpenGL"] },
+        license: { type: "string", enum: ["CC0-1.0"] },
+        outputDir: { type: "string" },
+        materialJsonPath: { type: "string" },
+      },
+    ),
   },
   {
     operationId: "asset.process_image",

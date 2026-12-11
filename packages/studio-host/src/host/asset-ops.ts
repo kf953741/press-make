@@ -42,6 +42,7 @@ import {
   classifyLibraryAssetKind,
   convertBlendToGlb,
   createRestrictedWorkspaceOps,
+  fetchAmbientCgAsset,
   findModel3dSlotsAtPath,
   generateCandidateAsset,
   generateProceduralGlbBuffer,
@@ -57,13 +58,16 @@ import {
   readGlbDocument,
   readRegularFileBounded,
   resolveActorPipelineBudget,
+  searchAmbientCgAssets,
   synthesizeProceduralWavBuffer,
   useAssetFromLibrary,
   upsertCreditsMarkdown,
   validateActorContractFile,
   type ActorContractFile,
+  type AmbientCgSearchResult,
   type AssetGenerationInput,
   type ConvertBlendToGlbResult,
+  type FetchAmbientCgAssetResult,
   type TurnExecutionResult,
   type UseAssetFromLibraryResult,
 } from "@pressmake/core";
@@ -74,6 +78,7 @@ import {
   AdoptVerifiedAssetToSessionRequestSchema,
   CheckWorkspacePixelArtRequestSchema,
   ConvertBlendToGlbRequestSchema,
+  FetchAmbientCgPbrRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
   GenerateProcedural3DPropRequestSchema,
   GenerateTtsAssetRequestSchema,
@@ -81,18 +86,21 @@ import {
   MAX_MANUAL_EDIT_BYTES,
   ProcessWorkspaceImageRequestSchema,
   ReadWorkspaceMediaAssetRequestSchema,
+  SearchAmbientCgPbrRequestSchema,
   SynthesizeProceduralAudioRequestSchema,
   UseAssetFromLibraryRequestSchema,
   type AdoptInlineGeneratedImageRequest,
   type AdoptVerifiedAssetToSessionRequest,
   type CheckWorkspacePixelArtRequest,
   type ConvertBlendToGlbRequest,
+  type FetchAmbientCgPbrRequest,
   type GenerateAndAdoptAssetRequest,
   type GenerateProcedural3DPropRequest,
   type GenerateTtsAssetRequest,
   type ImportLocalAssetRequest,
   type ProcessWorkspaceImageRequest,
   type ReadWorkspaceMediaAssetRequest,
+  type SearchAmbientCgPbrRequest,
   type SynthesizeProceduralAudioRequest,
   type UseAssetFromLibraryRequest,
 } from "../rpc.js";
@@ -1665,6 +1673,65 @@ export async function useAssetFromLibraryOp(
       writeCredits: true, defaultAttribution: { license: "Unspecified" },
     }, signal);
   });
+}
+
+export async function searchAmbientCgPbrOp(
+  host: StudioHostOpsContext,
+  rawReq: SearchAmbientCgPbrRequest,
+  signal?: AbortSignal,
+): Promise<AmbientCgSearchResult> {
+  const req = SearchAmbientCgPbrRequestSchema.parse(rawReq);
+  return searchAmbientCgAssets({
+    ...(req.query !== undefined ? { query: req.query } : {}),
+    ...(req.ids !== undefined ? { ids: req.ids } : {}),
+    ...(req.type !== undefined ? { type: req.type } : {}),
+    ...(req.sort !== undefined ? { sort: req.sort } : {}),
+    ...(req.limit !== undefined ? { limit: req.limit } : {}),
+    ...(req.offset !== undefined ? { offset: req.offset } : {}),
+    ...(host.ambientCgFetch ? { fetchImpl: host.ambientCgFetch } : {}),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function fetchAmbientCgPbrOp(
+  host: StudioHostOpsContext,
+  rawReq: FetchAmbientCgPbrRequest,
+): Promise<StudioAssetWriteResult<FetchAmbientCgAssetResult>> {
+  const req = FetchAmbientCgPbrRequestSchema.parse(rawReq);
+  return runVerifiedAssetWriteOp<FetchAmbientCgAssetResult>(
+    host,
+    req,
+    `Adopt CC0 ambientCG PBR asset ${req.assetId}`,
+    async (workspaceDir, signal) => {
+      const ops = createRestrictedWorkspaceOps(workspaceDir, { maxFileBytes: 32 * 1024 * 1024 });
+      return fetchAmbientCgAsset({
+        assetId: req.assetId,
+        ...(req.resolution !== undefined ? { resolution: req.resolution } : {}),
+        ...(req.format !== undefined ? { format: req.format } : {}),
+        ...(req.outputDir !== undefined ? { outputDir: req.outputDir } : {}),
+        ...(req.updateManifest !== undefined ? { updateManifest: req.updateManifest } : {}),
+        ...(req.writeCredits !== undefined ? { writeCredits: req.writeCredits } : {}),
+        ...(req.slotPrefix !== undefined ? { slotPrefix: req.slotPrefix } : {}),
+        ops,
+        ...(host.ambientCgCacheDir ? { cacheDir: host.ambientCgCacheDir } : {}),
+        ...(host.ambientCgFetch ? { fetchImpl: host.ambientCgFetch } : {}),
+        signal,
+      });
+    },
+    (fetched, artifact) => {
+      for (const [role, relPath] of Object.entries(fetched.workspaceMaps ?? {})) {
+        if (!relPath) continue;
+        const expectedHash = fetched.sha256s[role as keyof typeof fetched.sha256s];
+        const builtEntry = artifact.manifest.files.find((f) => f.path === relPath);
+        if (!builtEntry || (expectedHash && builtEntry.sha256Hex !== expectedHash)) {
+          throw new Error(`Built artifact missing verified ambientCG asset map ${relPath}`);
+        }
+      }
+      if (fetched.materialJsonPath && !artifact.manifest.files.some((f) => f.path === fetched.materialJsonPath)) {
+        throw new Error(`Built artifact missing ambientCG material descriptor ${fetched.materialJsonPath}`);
+      }
+    },
+  );
 }
 
 export async function generateProcedural3DPropOp(

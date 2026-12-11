@@ -1074,6 +1074,12 @@ export const AssetProvenanceSchema = z.object({
   provider: z.string().optional(),
   model: z.string().optional(),
   prompt: z.string().optional(),
+  sourceUrl: z
+    .string()
+    .url()
+    .max(500)
+    .refine((u) => /^https?:\/\//i.test(u), "sourceUrl must use http(s) protocol")
+    .optional(),
   referenceHash: z.string().refine(isValidSha256Hex).optional(),
 });
 export type AssetProvenance = z.infer<typeof AssetProvenanceSchema>;

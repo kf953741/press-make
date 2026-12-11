@@ -11,6 +11,14 @@ import {
   type ExperienceProbe,
 } from "./creative.js";
 import {
+  AMBIENTCG_ASSET_TYPES,
+  AMBIENTCG_FORMATS,
+  AMBIENTCG_RESOLUTIONS,
+  AMBIENTCG_SORT_MODES,
+  FetchPbrMaterialInputSchema,
+  SearchPbrMaterialsInputSchema,
+} from "./ambientcg.js";
+import {
   AUDIO_PRESETS,
   GLB_RUNTIME_PROFILES,
   MediaOperationKindSchema,
@@ -95,6 +103,22 @@ export const CREATOR_GENERATE_3D_MODEL_VEHICLE_ARGS = Object.freeze({
   ...CREATOR_GENERATE_3D_MODEL_MINIMAL_ARGS,
   assetProfile: "articulated-vehicle",
 });
+
+export const CREATOR_SEARCH_PBR_MATERIALS_MINIMAL_ARGS = Object.freeze(
+  SearchPbrMaterialsInputSchema.parse({
+    query: "asphalt",
+    type: "material",
+    limit: 5,
+  }),
+);
+
+export const CREATOR_FETCH_PBR_MATERIAL_MINIMAL_ARGS = Object.freeze(
+  FetchPbrMaterialInputSchema.parse({
+    assetId: "Asphalt033",
+    resolution: "1K",
+    format: "JPG",
+  }),
+);
 
 /**
  * 3. Minimal valid body for a new `src/assets.manifest.json`.
@@ -207,6 +231,7 @@ const HINT_FIELDS = new Set([
   "maxGameTriangles", "assetUsage", "texture", "pbr", "rig", "animationPreset", "animationPresets",
   "animationActions", "animationPrompts", "animationInPlace", "stylePreset", "preset", "durationSec",
   "query", "limit", "inputPath", "role", "budgetTier",
+  "assetId", "ids", "sort", "offset", "resolution", "format", "outputDir", "updateManifest", "writeCredits", "slotPrefix",
 ]);
 
 function normalizeIssuePath(issuePath?: readonly (string | number)[] | string): string {
@@ -344,6 +369,37 @@ export function formatAudioOrMediaEnumHint(options: {
       : { kind: "audio" };
   return capSchemaHint(
     `asset.library_search${pathNote}: kind must be one of all|image|audio|model3d (use "audio" for SFX/BGM). Minimal valid call: ${JSON.stringify(payload)}`,
+  );
+}
+
+/**
+ * Field-scoped hint for CC0 ambientCG PBR & HDRI operations (`search_pbr_materials`, `fetch_pbr_material`).
+ * Never echoes caller data; always emits a schema-locked minimal valid call.
+ */
+export function formatPbrMaterialSchemaHint(options: {
+  readonly operation: "asset.search_pbr_materials" | "asset.fetch_pbr_material";
+  readonly fieldPath?: string;
+}): string {
+  const issuePath = normalizeIssuePath(options.fieldPath);
+  const pathNote = issuePath ? ` (path: ${issuePath})` : "";
+  if (options.operation === "asset.search_pbr_materials") {
+    const payload = {
+      action: "search_pbr_materials",
+      ...CREATOR_SEARCH_PBR_MATERIALS_MINIMAL_ARGS,
+    };
+    return capSchemaHint(
+      `pressmake_asset (action: "search_pbr_materials")${pathNote}: type=${AMBIENTCG_ASSET_TYPES.join("|")}, ` +
+        `sort=${AMBIENTCG_SORT_MODES.join("|")}, limit 1..20. Minimal valid call: ${JSON.stringify(payload)}`,
+    );
+  }
+  const payload = {
+    action: "fetch_pbr_material",
+    ...CREATOR_FETCH_PBR_MATERIAL_MINIMAL_ARGS,
+  };
+  return capSchemaHint(
+    `pressmake_asset (action: "fetch_pbr_material")${pathNote}: requires assetId; resolution=${AMBIENTCG_RESOLUTIONS.join("|")} ` +
+      `(default 1K), format=${AMBIENTCG_FORMATS.join("|")}, optional outputDir under assets/. ` +
+      `Minimal valid call: ${JSON.stringify(payload)}`,
   );
 }
 

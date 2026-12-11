@@ -1,9 +1,17 @@
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer } from "@pressmake/core";
-import { VFX_RECIPE_LIMITS, type ExecutionPlanProposal, type TurnQuestionnaire } from "@pressmake/protocol";
+import {
+  AmbientCgMaterialManifestSchema,
+  AssetsManifestSchema,
+  VFX_RECIPE_LIMITS,
+  type ExecutionPlanProposal,
+  type TurnQuestionnaire,
+} from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
 import {
   CodexCodingSession,
   LEGACY_TO_UNIFIED_TOOL_MAP,
@@ -428,6 +436,7 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     expect(webPlan.map((t) => t.name)).toEqual(["pressmake_context", "pressmake_asset", "pressmake_plan"]);
     expect(getActionEnum(webPlan.find((t) => t.name === "pressmake_asset"))).toEqual([
       "library_search",
+      "search_pbr_materials",
       "check_pixel_art",
       "inspect_glb",
     ]);
@@ -911,6 +920,7 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
 
     // Blocked mutating unified calls in Plan Mode
     for (const [tool, args] of [
+      ["pressmake_asset", { action: "fetch_pbr_material", assetId: "Asphalt033" }],
       ["pressmake_asset", { action: "generate_image", prompt: "x", outputPath: "assets/x.png" }],
       ["pressmake_asset", { action: "generate_3d_prop", preset: "crate", outputPath: "assets/c.glb" }],
       ["pressmake_audio", { action: "procedural", preset: "coin", outputPath: "assets/c.wav" }],
@@ -1264,5 +1274,207 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
       if (prevEnv === undefined) delete process.env.PRESSMAKE_TOOL_SURFACE;
       else process.env.PRESSMAKE_TOOL_SURFACE = prevEnv;
     }
+  });
+
+  it("executes pressmake_asset search_pbr_materials & fetch_pbr_material with NormalGL priority, manifest registration, sandbox guards, and local cache hits", async () => {
+    const colorPng = makeTinyPng(16, 16);
+    const normalGlPng = makeTinyPng(16, 16);
+    const normalDxPng = makeTinyPng(12, 12);
+    const roughPng = makeTinyPng(16, 16);
+
+    const buildZip = (items: Array<{ name: string; data: Buffer }>): Buffer => {
+      const crcTable = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crcTable[n] = c >>> 0;
+      }
+      const crc32 = (buf: Uint8Array) => {
+        let c = 0xffffffff;
+        for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+      };
+      const localParts: Buffer[] = [];
+      const centralParts: Buffer[] = [];
+      let offset = 0;
+      for (const item of items) {
+        const nameBytes = Buffer.from(item.name, "utf8");
+        const compressed = deflateRawSync(item.data);
+        const sum = crc32(item.data);
+        const lh = Buffer.alloc(30);
+        lh.writeUInt32LE(0x04034b50, 0);
+        lh.writeUInt16LE(20, 4);
+        lh.writeUInt16LE(0x0800, 6);
+        lh.writeUInt16LE(8, 8);
+        lh.writeUInt32LE(sum, 14);
+        lh.writeUInt32LE(compressed.byteLength, 18);
+        lh.writeUInt32LE(item.data.byteLength, 22);
+        lh.writeUInt16LE(nameBytes.byteLength, 26);
+        localParts.push(lh, nameBytes, compressed);
+        const ch = Buffer.alloc(46);
+        ch.writeUInt32LE(0x02014b50, 0);
+        ch.writeUInt16LE((3 << 8) | 20, 4);
+        ch.writeUInt16LE(20, 6);
+        ch.writeUInt16LE(0x0800, 8);
+        ch.writeUInt16LE(8, 10);
+        ch.writeUInt32LE(sum, 16);
+        ch.writeUInt32LE(compressed.byteLength, 20);
+        ch.writeUInt32LE(item.data.byteLength, 24);
+        ch.writeUInt16LE(nameBytes.byteLength, 28);
+        ch.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+        ch.writeUInt32LE(offset, 42);
+        centralParts.push(ch, nameBytes);
+        offset += lh.byteLength + nameBytes.byteLength + compressed.byteLength;
+      }
+      const cd = Buffer.concat(centralParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(items.length, 8);
+      eocd.writeUInt16LE(items.length, 10);
+      eocd.writeUInt32LE(cd.byteLength, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([...localParts, cd, eocd]);
+    };
+
+    const zipBuf = buildZip([
+      { name: "Asphalt033_1K-PNG_Color.png", data: colorPng },
+      { name: "Asphalt033_1K-PNG_NormalGL.png", data: normalGlPng },
+      { name: "Asphalt033_1K-PNG_NormalDX.png", data: normalDxPng },
+      { name: "Asphalt033_1K-PNG_Roughness.png", data: roughPng },
+    ]);
+
+    const ambientCgFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("https://ambientcg.com/api/v3/assets")) {
+        return new Response(
+          JSON.stringify({
+            totalResults: 1,
+            assets: [
+              {
+                id: "Asphalt033",
+                type: "material",
+                title: "Asphalt 033",
+                url: "https://ambientcg.com/a/Asphalt033",
+                tags: ["asphalt", "road"],
+                maps: ["color", "normal", "roughness"],
+                downloads: [
+                  {
+                    attributes: "1K-PNG",
+                    extension: "zip",
+                    url: "https://ambientcg.com/get?file=Asphalt033_1K-PNG.zip",
+                    size: zipBuf.byteLength,
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "https://ambientcg.com/get?file=Asphalt033_1K-PNG.zip") {
+        return new Response(new Uint8Array(zipBuf), {
+          status: 200,
+          headers: { "content-type": "application/zip" },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const cacheDir = path.join(tempRoot, "ambientcg-secret-cache");
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const ctx = {
+      workspaceDir,
+      ops,
+      mode: "execute" as const,
+      engineId: "three-3d",
+      callbacks: { ambientCgCacheDir: cacheDir, ambientCgFetch },
+    };
+
+    // 1. search_pbr_materials works in BOTH Plan and Execute modes without external callbacks
+    const planSearch = await executeUnifiedHostTool(
+      { ...ctx, mode: "plan" },
+      "pressmake_asset",
+      { action: "search_pbr_materials", query: "asphalt", type: "material", limit: 5 },
+    );
+    expect(planSearch.ok).toBe(true);
+    const searchPayload = JSON.parse(planSearch.text) as {
+      provider: string;
+      license: string;
+      assets: Array<{ id: string }>;
+    };
+    expect(searchPayload.provider).toBe("ambientcg");
+    expect(searchPayload.license).toBe("CC0-1.0");
+    expect(searchPayload.assets[0]?.id).toBe("Asphalt033");
+
+    // 2. Sandbox rejection on outputDir outside assets/ returns schema-locked hint & never writes
+    const badDir = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "fetch_pbr_material",
+      assetId: "Asphalt033",
+      outputDir: "src/textures",
+    });
+    expect(badDir.ok).toBe(false);
+    expect(badDir.text).toContain("inside assets/");
+    expect(badDir.text).toContain('"action":"fetch_pbr_material"');
+    expect(badDir.text).not.toContain(cacheDir);
+
+    // 3. Valid fetch_pbr_material writes maps + material.json + src/assets.manifest.json, never leaks cacheDir
+    const fetched = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "fetch_pbr_material",
+      assetId: "Asphalt033",
+      resolution: "1K",
+      format: "PNG",
+    });
+    expect(fetched.ok).toBe(true);
+    expect(fetched.text).not.toContain(cacheDir);
+    expect(fetched.details).toMatchObject({
+      assetId: "Asphalt033",
+      cacheHit: false,
+      normalConvention: "OpenGL",
+      license: "CC0-1.0",
+      outputDir: "assets/textures/ambientcg/Asphalt033",
+      materialJsonPath: "assets/textures/ambientcg/Asphalt033/material.json",
+      manifestUpdated: true,
+    });
+
+    const materialJson = AmbientCgMaterialManifestSchema.parse(
+      JSON.parse(await readFile(path.join(workspaceDir, "assets/textures/ambientcg/Asphalt033/material.json"), "utf8")),
+    );
+    expect(materialJson.maps.normalGL).toBe("Asphalt033_1K-PNG_NormalGL.png");
+    expect(Object.values(materialJson.maps).some((f) => /NormalDX/i.test(f ?? ""))).toBe(false);
+
+    const manifest = AssetsManifestSchema.parse(
+      JSON.parse(await readFile(path.join(workspaceDir, "src/assets.manifest.json"), "utf8")),
+    );
+    expect(manifest.slots.find((s) => s.slotId === "ambientcg-asphalt033-normalgl")).toMatchObject({
+      adoptedHash: sha256Hex(normalGlPng),
+      provenance: {
+        source: "library-cc0",
+        license: "CC0-1.0",
+        provider: "ambientcg",
+        sourceUrl: "https://ambientcg.com/a/Asphalt033",
+      },
+    });
+
+    // 4. Second call hits local cache with 0 network requests
+    const zeroFetch = vi.fn(async () => {
+      throw new Error("Should hit cache without network");
+    }) as unknown as typeof fetch;
+    const cachedRes = await executeUnifiedHostTool(
+      { ...ctx, callbacks: { ambientCgCacheDir: cacheDir, ambientCgFetch: zeroFetch } },
+      "pressmake_asset",
+      {
+        action: "fetch_pbr_material",
+        assetId: "Asphalt033",
+        resolution: "1K",
+        format: "PNG",
+        outputDir: "assets/textures/road-copy",
+      },
+    );
+    expect(cachedRes.ok).toBe(true);
+    expect(cachedRes.details).toMatchObject({
+      cacheHit: true,
+      outputDir: "assets/textures/road-copy",
+    });
+    expect(zeroFetch).not.toHaveBeenCalled();
   });
 });

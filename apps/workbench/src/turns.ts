@@ -3529,6 +3529,8 @@ export function createTurnController(context: TurnControllerContext) {
           library_search: "检索素材库",
           library_use: "导入素材库资源",
           library_import: "归档素材到库",
+          search_pbr_materials: "检索 CC0 PBR 材质",
+          fetch_pbr_material: "下载 CC0 PBR 材质",
         };
         const mapped = actionHead ? assetActionLabels[actionHead] : undefined;
         if (mapped) {
