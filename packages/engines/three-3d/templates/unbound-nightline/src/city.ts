@@ -1,10 +1,10 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { getRoadCenterX, getRoadHeading, LAMP_SPACING, TRACK_PERIOD } from './road';
+import { LAMP_SPACING, ROAD_HALF_WIDTH, type ClosedCircuitTrack } from './track';
 
 export interface CitySceneryRig {
   group: THREE.Group;
-  update: (time: number, carPos: THREE.Vector3) => void;
+  update: (time: number, carPos: THREE.Vector3, playerS: number) => void;
 }
 
 function makeHaloTexture(innerColor: string, midColor: string): THREE.CanvasTexture {
@@ -23,11 +23,6 @@ function makeHaloTexture(innerColor: string, midColor: string): THREE.CanvasText
   return tex;
 }
 
-/**
- * World-Space Triplanar Architectural Dark-Glass & Lit-Interior Office Window Material.
- * Works cleanly even when GLB building facades have no UVs!
- * 62% unlit dark mirror glass reflecting night HDRI + 38% varied warm/cool lit offices with mullions & blinds.
- */
 function createTriplanarWindowMaterial(biasWarm: number, isStorefront = false): THREE.MeshPhysicalMaterial {
   const mat = new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(0x0a1324),
@@ -54,8 +49,14 @@ function createTriplanarWindowMaterial(biasWarm: number, isStorefront = false): 
       .replace(
         '#include <worldpos_vertex>',
         `#include <worldpos_vertex>
-        vArchWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
-        vArchWorldNor = normalize(mat3(modelMatrix) * objectNormal);`,
+        vec4 archLocalPos = vec4(transformed, 1.0);
+        vec3 archLocalNor = objectNormal;
+        #ifdef USE_INSTANCING
+          archLocalPos = instanceMatrix * archLocalPos;
+          archLocalNor = mat3(instanceMatrix) * archLocalNor;
+        #endif
+        vArchWorldPos = (modelMatrix * archLocalPos).xyz;
+        vArchWorldNor = normalize(mat3(modelMatrix) * archLocalNor);`,
       );
 
     shader.fragmentShader = shader.fragmentShader
@@ -84,7 +85,6 @@ function createTriplanarWindowMaterial(biasWarm: number, isStorefront = false): 
         vec2 winCell = floor(winGrid);
         vec2 winUv = fract(winGrid);
 
-        // Crisp dark aluminum structural mullions & floor spandrel bands
         float mullionX = step(winUv.x, 0.09) + step(0.91, winUv.x);
         float mullionY = step(winUv.y, 0.16) + step(0.90, winUv.y);
         float subMullion = step(abs(winUv.x - 0.5), 0.025);
@@ -104,16 +104,13 @@ function createTriplanarWindowMaterial(biasWarm: number, isStorefront = false): 
         float tintRnd = archHash21(winCell * 1.7 + 7.1);
         float blindRnd = archHash21(winCell * 2.3 + 19.4);
 
-        // ~38% lit rooms, ~62% unlit dark reflective midnight mirror glass!
         float litThresh = mix(0.61, 0.48, uStorefront);
         float isLit = smoothstep(litThresh, litThresh + 0.03, roomRnd);
 
-        // Realistic office interior ceiling-to-floor falloff + Venetian blind micro-slats + desk silhouette
         float ceilingGrad = mix(0.32, 1.15, smoothstep(0.16, 0.88, winUv.y));
         float blinds = mix(1.0, 0.45 + 0.55 * step(0.38, fract(winUv.y * 14.0)), step(0.45, blindRnd) * smoothstep(0.42, 0.88, winUv.y));
         float furniture = mix(0.38, 1.0, smoothstep(0.18, 0.36, winUv.y + 0.08 * sin(winUv.x * 9.0 + roomRnd * 12.0)));
 
-        // Rich varied warm tungsten / cool office fluorescent / subtle cyan-amber palette
         vec3 warmCol = vec3(1.00, 0.68, 0.34);
         vec3 coolCol = vec3(0.46, 0.78, 1.00);
         vec3 tealCol = vec3(0.18, 0.88, 0.96);
@@ -127,19 +124,16 @@ function createTriplanarWindowMaterial(biasWarm: number, isStorefront = false): 
         totalEmissiveRadiance = roomCol * isLit * ceilingGrad * blinds * furniture * intensity * (1.0 - mullionMask);`,
       );
   };
-  mat.customProgramCacheKey = () => `triplanar-win-${biasWarm.toFixed(2)}-${isStorefront ? 1 : 0}`;
+  mat.customProgramCacheKey = () => `triplanar-win-inst-${biasWarm.toFixed(2)}-${isStorefront ? 1 : 0}`;
   return mat;
 }
 
-/**
- * Generates 4 distinct crisp high-res expressway gantry signboards (1024x256) so gantries NEVER clone-stamp!
- */
 function createGantrySignTextures(): THREE.CanvasTexture[] {
   const specs = [
-    { badge: 'HWY 04', badgeBg: '#00e5ff', badgeFg: '#050811', top: 'APEX NIGHTLINE // SECTOR 04', sub: 'BAYSIDE EXPRESSWAY   •   EXIT 09', accent: '#b8ff2c' },
-    { badge: 'M-08', badgeBg: '#ff2288', badgeFg: '#ffffff', top: 'MIDNIGHT LOOP // HARBOR', sub: 'DOWNTOWN TUNNEL   •   2.4 KM', accent: '#00e8ff' },
-    { badge: 'S-14', badgeBg: '#b8ff2c', badgeFg: '#050811', top: 'LAKESHORE EXPWY // NORTH', sub: 'INDUSTRIAL DOCKS   •   EXIT 14', accent: '#ff2288' },
-    { badge: 'W-01', badgeBg: '#ff9d1c', badgeFg: '#050811', top: 'WANGAN CROSSING // WEST', sub: 'SKYLINE TOLLWAY   •   EXPRESS LANES', accent: '#00e8ff' },
+    { badge: 'HWY 04', badgeBg: '#00e5ff', badgeFg: '#050811', top: 'APEX NIGHTLINE // SECTOR 01', sub: 'BAYSIDE EXPRESSWAY   •   FAST SWEEP', accent: '#b8ff2c' },
+    { badge: 'M-08', badgeBg: '#ff2288', badgeFg: '#ffffff', top: 'MIDNIGHT LOOP // CHICANE', sub: 'DOWNTOWN S-CURVE   •   WATCH APEX', accent: '#00e8ff' },
+    { badge: 'S-14', badgeBg: '#b8ff2c', badgeFg: '#050811', top: 'LAKESHORE EXPWY // HAIRPIN', sub: 'DRIFT ZONE AHEAD   •   CHARGE NITRO', accent: '#ff2288' },
+    { badge: 'W-01', badgeBg: '#ff9d1c', badgeFg: '#050811', top: 'WANGAN TUNNEL // FINAL SPRINT', sub: 'FULL THROTTLE   •   FINISH LINE AHEAD', accent: '#00e8ff' },
   ];
 
   return specs.map((s) => {
@@ -194,16 +188,12 @@ function createGantrySignTextures(): THREE.CanvasTexture[] {
 
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
-    tex.flipY = false; // Match glTF 2.0 UV convention on Gantry_Truss signboard!
+    tex.flipY = false;
     tex.needsUpdate = true;
     return tex;
   });
 }
 
-/**
- * Generates 6 totally distinct backlit vertical Japanese/Cyber/Motorsport roadside neon billboard textures
- * to break up repetitive VVV clone-army signage!
- */
 function createVariedPylonBillboardTextures(): THREE.CanvasTexture[] {
   const designs = [
     { bg: '#06111e', border: '#00ecff', accent: '#ff2288', jp: ['深', '夜', '高', '速'], tag: 'NIGHTLINE 04', stripe: '#b8ff2c' },
@@ -385,16 +375,78 @@ function findPrefab(scene: THREE.Object3D, expectedName: string): THREE.Object3D
   return found;
 }
 
-export async function buildKitbashCity(loader: GLTFLoader): Promise<CitySceneryRig> {
+interface PrefabMeshPart {
+  geometry: THREE.BufferGeometry;
+  localMatrix: THREE.Matrix4;
+  origMaterialName: string;
+}
+
+function extractPrefabParts(prefab: THREE.Object3D, hideNeonPanels = false): PrefabMeshPart[] {
+  const clone = prefab.clone(true);
+  clone.position.set(0, 0, 0);
+  clone.rotation.set(0, 0, 0);
+  clone.scale.set(1, 1, 1);
+  clone.updateMatrixWorld(true);
+
+  const parts: PrefabMeshPart[] = [];
+  clone.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    if (Array.isArray(child.material)) {
+      // Split or pick primary material if multi-material
+      const matName = (child.material[0]?.name || '').toLowerCase();
+      parts.push({
+        geometry: child.geometry,
+        localMatrix: child.matrixWorld.clone(),
+        origMaterialName: matName,
+      });
+    } else if (child.material) {
+      const matName = (child.material.name || '').toLowerCase();
+      if (hideNeonPanels && (matName.includes('neon_magenta') || matName.includes('neon_amber') || matName.includes('neon_cyan'))) {
+        return;
+      }
+      parts.push({
+        geometry: child.geometry,
+        localMatrix: child.matrixWorld.clone(),
+        origMaterialName: matName,
+      });
+    }
+  });
+  return parts;
+}
+
+function addInstancedPrefabGroup(
+  parent: THREE.Group,
+  parts: PrefabMeshPart[],
+  transforms: THREE.Matrix4[],
+  resolveMat: (origName: string) => THREE.Material,
+) {
+  if (transforms.length === 0 || parts.length === 0) return;
+  const combined = new THREE.Matrix4();
+  for (const part of parts) {
+    const mat = resolveMat(part.origMaterialName);
+    const inst = new THREE.InstancedMesh(part.geometry, mat, transforms.length);
+    for (let i = 0; i < transforms.length; i++) {
+      combined.multiplyMatrices(transforms[i], part.localMatrix);
+      inst.setMatrixAt(i, combined);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    inst.frustumCulled = false;
+    parent.add(inst);
+  }
+}
+
+export async function buildKitbashCity(
+  loader: GLTFLoader,
+  track: ClosedCircuitTrack,
+): Promise<CitySceneryRig> {
   const group = new THREE.Group();
-  group.name = 'KitbashCityBoulevard';
+  group.name = 'KitbashCityCircuit';
 
   const skylineRing = createDistantSkylineRing();
   group.add(skylineRing);
 
   const gltf = await loader.loadAsync('./assets/models/city_kitbash.glb');
 
-  // Shared architectural PBR & World-Space Triplanar Window Shaders (kills blank pastel walls forever!)
   const winCoolMat = createTriplanarWindowMaterial(-0.45, false);
   const winWarmMat = createTriplanarWindowMaterial(0.55, false);
   const storefrontMat = createTriplanarWindowMaterial(0.35, true);
@@ -428,7 +480,6 @@ export async function buildKitbashCity(loader: GLTFLoader): Promise<CitySceneryR
   const lampEmissiveMat = makeNeonMat(0xd4ecff, 3.0);
   const beaconRedMat = makeNeonMat(0xff102c, 3.2);
 
-  // 4 distinct neon colorway themes so adjacent skyscrapers NEVER look like identical clones!
   const neonThemes: NeonPaletteTheme[] = [
     { primary: makeNeonMat(0x00dcff, 2.35), secondary: makeNeonMat(0xff1884, 2.45), tertiary: makeNeonMat(0xff9614, 2.15) },
     { primary: makeNeonMat(0xb8ff2c, 2.15), secondary: makeNeonMat(0xa028ff, 2.35), tertiary: makeNeonMat(0x00e0ff, 2.25) },
@@ -436,53 +487,35 @@ export async function buildKitbashCity(loader: GLTFLoader): Promise<CitySceneryR
     { primary: makeNeonMat(0x3898ff, 2.30), secondary: makeNeonMat(0xff2088, 2.40), tertiary: makeNeonMat(0xb8ff2c, 2.10) },
   ];
 
-  const applyMaterials = (
-    obj: THREE.Object3D,
-    theme: NeonPaletteTheme,
-    isTower: boolean,
-    gantrySignTex?: THREE.CanvasTexture,
-  ) => {
-    const swap = (m: THREE.Material): THREE.Material => {
-      const n = (m.name || '').toLowerCase();
-      if (n.includes('sign_gantry')) {
-        if (gantrySignTex) {
-          return new THREE.MeshStandardMaterial({
-            map: gantrySignTex,
-            emissive: new THREE.Color(0xffffff),
-            emissiveMap: gantrySignTex,
-            emissiveIntensity: 1.32,
-            roughness: 0.22,
-            metalness: 0.1,
-            side: THREE.DoubleSide,
-            toneMapped: false,
-          });
-        }
-        const cl = (m as THREE.MeshStandardMaterial).clone();
-        cl.emissiveIntensity = 1.28;
-        cl.toneMapped = false;
-        return cl;
+  const resolveThemedMat = (origName: string, theme: NeonPaletteTheme, isTower: boolean, gantrySignTex?: THREE.CanvasTexture): THREE.Material => {
+    const n = origName.toLowerCase();
+    if (n.includes('sign_gantry')) {
+      if (gantrySignTex) {
+        return new THREE.MeshStandardMaterial({
+          map: gantrySignTex,
+          emissive: new THREE.Color(0xffffff),
+          emissiveMap: gantrySignTex,
+          emissiveIntensity: 1.32,
+          roughness: 0.22,
+          metalness: 0.1,
+          side: THREE.DoubleSide,
+          toneMapped: false,
+        });
       }
-      if (n.includes('neon_cyan')) return theme.primary;
-      if (n.includes('neon_magenta')) return theme.secondary;
-      if (n.includes('neon_amber')) return theme.tertiary;
-      if (n.includes('beacon')) return beaconRedMat;
-      // On Tower_Midrise_C, mat_lamp_emissive is the street-level storefront wall -> dark reflective storefront glass!
-      if (n.includes('lamp')) return isTower ? storefrontMat : lampEmissiveMat;
-      if (n.includes('window_warm')) return winWarmMat;
-      if (n.includes('window_cool') || n.includes('window')) return winCoolMat;
-      if (n.includes('glass')) return glassTowerMat;
-      if (n.includes('steel_brushed')) return brushedSteelMat;
-      if (n.includes('steel')) return darkSteelMat;
-      if (n.includes('concrete')) return concreteDarkMat;
-      return concreteDarkMat;
-    };
-
-    obj.traverse((child) => {
-      if (child instanceof THREE.Mesh) {
-        if (Array.isArray(child.material)) child.material = child.material.map(swap);
-        else if (child.material) child.material = swap(child.material);
-      }
-    });
+      return darkSteelMat;
+    }
+    if (n.includes('neon_cyan')) return theme.primary;
+    if (n.includes('neon_magenta')) return theme.secondary;
+    if (n.includes('neon_amber')) return theme.tertiary;
+    if (n.includes('beacon')) return beaconRedMat;
+    if (n.includes('lamp')) return isTower ? storefrontMat : lampEmissiveMat;
+    if (n.includes('window_warm')) return winWarmMat;
+    if (n.includes('window_cool') || n.includes('window')) return winCoolMat;
+    if (n.includes('glass')) return glassTowerMat;
+    if (n.includes('steel_brushed')) return brushedSteelMat;
+    if (n.includes('steel')) return darkSteelMat;
+    if (n.includes('concrete')) return concreteDarkMat;
+    return concreteDarkMat;
   };
 
   const prefabs = {
@@ -503,18 +536,8 @@ export async function buildKitbashCity(loader: GLTFLoader): Promise<CitySceneryR
   };
 
   const towerList = [prefabs.towerGlass, prefabs.towerCyber, prefabs.towerMidrise].filter(Boolean) as THREE.Object3D[];
+  const towerParts = towerList.map((t) => extractPrefabParts(t, false));
   const towerHalfWidths = towerList.map((t) => measureHalfWidth(t, 10));
-
-  const cloneCentered = (prefab: THREE.Object3D): THREE.Object3D => {
-    const c = prefab.clone(true);
-    c.position.set(0, 0, 0);
-    c.rotation.set(0, 0, 0);
-    c.scale.set(1, 1, 1);
-    return c;
-  };
-
-  const zStart = -TRACK_PERIOD * 1.25;
-  const zEnd = TRACK_PERIOD * 0.6;
 
   let rng = 2026;
   const rand = () => {
@@ -522,79 +545,176 @@ export async function buildKitbashCity(loader: GLTFLoader): Promise<CitySceneryR
     return rng / 4294967296;
   };
 
-  // === 1. Dense Front-Row Architectural Canyon (triplanar windows + 4 neon themes!) ===
+  const dummy = new THREE.Object3D();
+  const tmpPos = new THREE.Vector3();
+  const tmpTan = new THREE.Vector3();
+  const tmpRight = new THREE.Vector3();
+
+  // Collect instanced tower transforms grouped by (towerIdx, themeIdx)
+  const towerBuckets: THREE.Matrix4[][][] = towerList.map(() => neonThemes.map(() => []));
+
   if (towerList.length > 0) {
+    // 1. Front-row skyscraper canyon along both sides of closed track
     for (const side of [-1, 1]) {
-      let z = zStart;
+      let s = 12;
       let idx = 0;
-      while (z < zEnd) {
+      while (s < track.totalLength - 12) {
+        const smp = track.sampleAtS(s, tmpPos, tmpTan, tmpRight);
         const tIdx = (idx + (side > 0 ? 1 : 0)) % towerList.length;
-        const prefab = towerList[tIdx];
         const halfW = towerHalfWidths[tIdx];
-        const clone = cloneCentered(prefab);
-        applyMaterials(clone, neonThemes[(idx + (side > 0 ? 2 : 0)) % neonThemes.length], true);
+        const themeIdx = (idx + (side > 0 ? 2 : 0)) % neonThemes.length;
 
-        const sx = 0.92 + rand() * 0.26;
-        const sy = 0.86 + rand() * 0.48;
-        const sz = 0.92 + rand() * 0.24;
-        clone.scale.set(sx, sy, sz);
+        const sx = 0.90 + rand() * 0.24;
+        const sy = 0.85 + rand() * 0.48;
+        const sz = 0.90 + rand() * 0.24;
 
-        const cx = getRoadCenterX(z);
-        const yaw = getRoadHeading(z);
-        const latOffset = 16.6 + halfW * sx + rand() * 3.8;
-        clone.position.set(cx + side * latOffset, 0, z);
-        clone.rotation.y = yaw + (side < 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
-        group.add(clone);
+        const latOffset = 17.4 + halfW * sx + rand() * 4.2;
+        const wx = smp.pos.x + tmpRight.x * side * latOffset;
+        const wz = smp.pos.z + tmpRight.z * side * latOffset;
 
-        z += 23.0 + rand() * 8.5;
+        // Guarantee building never clips any other segment of the closed circuit!
+        const minClearance = ROAD_HALF_WIDTH + halfW * Math.max(sx, sz) + 4.8;
+        if (track.distanceToTrack(wx, wz) >= minClearance) {
+          dummy.position.set(wx, 0, wz);
+          dummy.rotation.set(0, smp.heading + (side < 0 ? Math.PI * 0.5 : -Math.PI * 0.5), 0);
+          dummy.scale.set(sx, sy, sz);
+          dummy.updateMatrix();
+          towerBuckets[tIdx][themeIdx].push(dummy.matrix.clone());
+        }
+
+        s += 26.0 + rand() * 9.0;
         idx++;
       }
     }
 
-    // === 2. Second-Row Towering Skyline Depth ===
+    // 2. Second-row skyline towers for deep urban canyon
     for (const side of [-1, 1]) {
-      let z = zStart + 14;
+      let s = 22;
       let idx = 0;
-      while (z < zEnd) {
+      while (s < track.totalLength - 18) {
+        const smp = track.sampleAtS(s, tmpPos, tmpTan, tmpRight);
         const tIdx = idx % Math.min(2, towerList.length);
-        const prefab = towerList[tIdx];
-        const clone = cloneCentered(prefab);
-        applyMaterials(clone, neonThemes[(idx + 1) % neonThemes.length], true);
+        const halfW = towerHalfWidths[tIdx];
+        const themeIdx = (idx + 1) % neonThemes.length;
 
-        const sx = 1.12 + rand() * 0.35;
-        const sy = 1.28 + rand() * 0.65;
-        clone.scale.set(sx, sy, sx);
+        const sx = 1.12 + rand() * 0.34;
+        const sy = 1.25 + rand() * 0.62;
+        const latOffset = 48.0 + rand() * 18.0;
+        const wx = smp.pos.x + tmpRight.x * side * latOffset;
+        const wz = smp.pos.z + tmpRight.z * side * latOffset;
 
-        const cx = getRoadCenterX(z);
-        const yaw = getRoadHeading(z);
-        const latOffset = 46.0 + rand() * 18.0;
-        clone.position.set(cx + side * latOffset, 0, z);
-        clone.rotation.y = yaw + Math.floor(rand() * 4) * (Math.PI * 0.5);
-        group.add(clone);
+        const minClearance = ROAD_HALF_WIDTH + halfW * sx + 5.5;
+        if (track.distanceToTrack(wx, wz) >= minClearance) {
+          dummy.position.set(wx, 0, wz);
+          dummy.rotation.set(0, smp.heading + Math.floor(rand() * 4) * (Math.PI * 0.5), 0);
+          dummy.scale.set(sx, sy, sx);
+          dummy.updateMatrix();
+          towerBuckets[tIdx][themeIdx].push(dummy.matrix.clone());
+        }
 
-        z += 34.0 + rand() * 12.0;
+        s += 38.0 + rand() * 12.0;
         idx++;
+      }
+    }
+
+    for (let tIdx = 0; tIdx < towerList.length; tIdx++) {
+      for (let th = 0; th < neonThemes.length; th++) {
+        addInstancedPrefabGroup(
+          group,
+          towerParts[tIdx],
+          towerBuckets[tIdx][th],
+          (orig) => resolveThemedMat(orig, neonThemes[th], true),
+        );
       }
     }
   }
 
-  // === 3. Varied Overhead Expressway Gantries (4 distinct signboards!) ===
+  // 3. Varied Overhead Expressway Gantries (avoiding Start/Finish at 0 & checkpoints at 0.25, 0.50, 0.75)
   const gantryTextures = createGantrySignTextures();
   if (prefabs.gantry) {
-    const gantrySpacing = 88;
-    const firstGantryZ = -224 - Math.ceil((-224 - zStart) / gantrySpacing) * gantrySpacing;
-    for (let z = firstGantryZ; z < zEnd; z += gantrySpacing) {
-      const g = cloneCentered(prefabs.gantry);
-      const distFromHero = Math.round((z - -224) / gantrySpacing);
-      const signIdx = ((distFromHero % gantryTextures.length) + gantryTextures.length) % gantryTextures.length;
-      applyMaterials(g, neonThemes[signIdx % neonThemes.length], false, gantryTextures[signIdx]);
-      g.position.set(getRoadCenterX(z), 0, z);
-      g.rotation.y = getRoadHeading(z);
+    const gantryFracs = [0.09, 0.34, 0.59, 0.80];
+    gantryFracs.forEach((frac, gi) => {
+      const smp = track.sampleAtS(track.totalLength * frac);
+      const g = prefabs.gantry!.clone(true);
+      const signTex = gantryTextures[gi % gantryTextures.length];
+      g.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          if (Array.isArray(child.material)) {
+            child.material = child.material.map((m) => resolveThemedMat(m.name || '', neonThemes[gi % neonThemes.length], false, signTex));
+          } else if (child.material) {
+            child.material = resolveThemedMat(child.material.name || '', neonThemes[gi % neonThemes.length], false, signTex);
+          }
+        }
+      });
+      g.position.copy(smp.pos);
+      g.rotation.set(0, smp.heading, 0);
       group.add(g);
-    }
+    });
   }
 
-  // === 4. Arched Highway Streetlamps + Volumetric Mist Halo Sprites ===
+  // 4. Neon Light Tunnel / Illuminated Expressway Arch Ribs on the final sprint sweep!
+  {
+    const { startS, endS } = track.tunnelRange;
+    const ribSpacing = 12.0;
+    const ribCount = Math.floor((endS - startS) / ribSpacing) + 1;
+    const archWidth = ROAD_HALF_WIDTH * 2 + 2.4;
+    const archHeight = 7.4;
+
+    const frameMat = darkSteelMat;
+    const cyanRibMat = makeNeonMat(0x00f0ff, 2.5);
+    const magRibMat = makeNeonMat(0xff2288, 2.5);
+
+    const postGeo = new THREE.BoxGeometry(0.42, archHeight, 0.55);
+    const topGeo = new THREE.BoxGeometry(archWidth, 0.45, 0.55);
+    const neonTopGeo = new THREE.BoxGeometry(archWidth - 1.2, 0.16, 0.22);
+    const neonSideGeo = new THREE.BoxGeometry(0.16, archHeight - 0.8, 0.22);
+
+    const topInst = new THREE.InstancedMesh(topGeo, frameMat, ribCount);
+    const postInst = new THREE.InstancedMesh(postGeo, frameMat, ribCount * 2);
+    const cyanTopInst = new THREE.InstancedMesh(neonTopGeo, cyanRibMat, Math.ceil(ribCount / 2));
+    const magTopInst = new THREE.InstancedMesh(neonTopGeo, magRibMat, Math.ceil(ribCount / 2));
+    const sideGlowInst = new THREE.InstancedMesh(neonSideGeo, cyanRibMat, ribCount * 2);
+
+    let cIdx = 0;
+    let mIdx = 0;
+    for (let i = 0; i < ribCount; i++) {
+      const s = startS + i * ribSpacing;
+      const smp = track.sampleAtS(s, tmpPos, tmpTan, tmpRight);
+
+      dummy.position.set(smp.pos.x, archHeight, smp.pos.z);
+      dummy.rotation.set(0, smp.heading, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      topInst.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(smp.pos.x, archHeight - 0.26, smp.pos.z);
+      dummy.updateMatrix();
+      if (i % 2 === 0 && cIdx < cyanTopInst.count) cyanTopInst.setMatrixAt(cIdx++, dummy.matrix);
+      else if (mIdx < magTopInst.count) magTopInst.setMatrixAt(mIdx++, dummy.matrix);
+
+      for (let si = 0; si < 2; si++) {
+        const side = si === 0 ? -1 : 1;
+        dummy.position.copy(smp.pos).addScaledVector(tmpRight, side * (ROAD_HALF_WIDTH + 0.9));
+        dummy.position.y = archHeight * 0.5;
+        dummy.updateMatrix();
+        postInst.setMatrixAt(i * 2 + si, dummy.matrix);
+
+        dummy.position.copy(smp.pos).addScaledVector(tmpRight, side * (ROAD_HALF_WIDTH + 0.68));
+        dummy.position.y = archHeight * 0.5;
+        dummy.updateMatrix();
+        sideGlowInst.setMatrixAt(i * 2 + si, dummy.matrix);
+      }
+    }
+    cyanTopInst.count = cIdx;
+    magTopInst.count = mIdx;
+    [topInst, postInst, cyanTopInst, magTopInst, sideGlowInst].forEach((inst) => {
+      inst.instanceMatrix.needsUpdate = true;
+      inst.frustumCulled = false;
+      group.add(inst);
+    });
+  }
+
+  // 5. Arched Streetlamps + Mist Halo Sprites along Closed Track (InstancedMesh!)
   const coolHaloTex = makeHaloTexture('rgba(225,245,255,0.92)', 'rgba(55,175,255,0.34)');
   const magHaloTex = makeHaloTexture('rgba(255,215,238,0.88)', 'rgba(255,36,142,0.30)');
   const coolHaloMat = new THREE.SpriteMaterial({
@@ -602,47 +722,57 @@ export async function buildKitbashCity(loader: GLTFLoader): Promise<CitySceneryR
     transparent: true,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
-    opacity: 0.42,
+    opacity: 0.40,
   });
   const magHaloMat = new THREE.SpriteMaterial({
     map: magHaloTex,
     transparent: true,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
-    opacity: 0.34,
+    opacity: 0.32,
   });
 
   if (prefabs.lamp) {
+    const lampParts = extractPrefabParts(prefabs.lamp, false);
     const lampBox = new THREE.Box3().setFromObject(prefabs.lamp);
     const lampCenter = new THREE.Vector3();
     lampBox.getCenter(lampCenter);
     const lampTopY = Math.max(7.2, lampBox.max.y - 0.5);
     const armFacesPosX = lampCenter.x >= 0;
 
-    const firstLampZ = Math.floor(zStart / LAMP_SPACING) * LAMP_SPACING;
-    for (let z = firstLampZ; z < zEnd; z += LAMP_SPACING) {
-      const cx = getRoadCenterX(z);
-      const yaw = getRoadHeading(z);
-      const lampIdx = Math.round(z / LAMP_SPACING);
-      const isMag = Math.abs(lampIdx) % 2 === 1;
+    const lampMatrices: THREE.Matrix4[] = [];
+    const lampCount = Math.floor(track.totalLength / LAMP_SPACING);
+    for (let i = 0; i < lampCount; i++) {
+      const s = i * LAMP_SPACING;
+      const smp = track.sampleAtS(s, tmpPos, tmpTan, tmpRight);
+      const isMag = i % 2 === 1;
 
       for (const side of [-1, 1]) {
-        const lamp = cloneCentered(prefabs.lamp);
-        applyMaterials(lamp, neonThemes[Math.abs(lampIdx) % neonThemes.length], false);
-        lamp.position.set(cx + side * 12.25, 0, z);
+        const lx = smp.pos.x + tmpRight.x * side * 12.25;
+        const lz = smp.pos.z + tmpRight.z * side * 12.25;
         const inwardYaw = side < 0 ? (armFacesPosX ? 0 : Math.PI) : (armFacesPosX ? Math.PI : 0);
-        lamp.rotation.y = yaw + inwardYaw;
-        group.add(lamp);
+
+        dummy.position.set(lx, 0, lz);
+        dummy.rotation.set(0, smp.heading + inwardYaw, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        lampMatrices.push(dummy.matrix.clone());
 
         const sp = new THREE.Sprite(isMag ? magHaloMat : coolHaloMat);
-        sp.position.set(cx + side * 8.45, lampTopY - 0.15, z);
+        sp.position.set(
+          smp.pos.x + tmpRight.x * side * 8.45,
+          lampTopY - 0.15,
+          smp.pos.z + tmpRight.z * side * 8.45,
+        );
         sp.scale.set(3.8, 3.8, 1);
         group.add(sp);
       }
     }
+
+    addInstancedPrefabGroup(group, lampParts, lampMatrices, (orig) => resolveThemedMat(orig, neonThemes[0], false));
   }
 
-  // === 5. Varied Roadside Cyber/Japanese Neon Sign Pylons (6 distinct backlit signs — ZERO VVV clones!) ===
+  // 6. Varied Roadside Neon Sign Pylons (Instanced pylon bodies + 6 distinct billboard InstancedMeshes!)
   const billboardTextures = createVariedPylonBillboardTextures();
   const billboardGeo = new THREE.BoxGeometry(2.15, 4.85, 0.56);
   const billboardMaterials = billboardTextures.map((tex) => [
@@ -671,68 +801,68 @@ export async function buildKitbashCity(loader: GLTFLoader): Promise<CitySceneryR
   ]);
 
   if (prefabs.pylon) {
-    const pylonSpacing = 44;
-    const firstPylonZ = -202 - Math.ceil((-202 - zStart) / pylonSpacing) * pylonSpacing;
+    const pylonParts = extractPrefabParts(prefabs.pylon, true);
+    const pylonMatrices: THREE.Matrix4[] = [];
+    const boardBuckets: THREE.Matrix4[][] = billboardMaterials.map(() => []);
+    const pylonSpacing = 52;
     let pIdx = 0;
-    for (let z = firstPylonZ; z < zEnd; z += pylonSpacing) {
+
+    for (let s = 26; s < track.totalLength - 26; s += pylonSpacing) {
       for (const side of [-1, 1]) {
-        const zOff = side > 0 ? 18 : 0;
-        const pz = z + zOff;
-        const pcx = getRoadCenterX(pz);
-        const pyaw = getRoadHeading(pz);
+        const ps = track.wrapS(s + (side > 0 ? 22 : 0));
+        const smp = track.sampleAtS(ps, tmpPos, tmpTan, tmpRight);
+        const px = smp.pos.x + tmpRight.x * side * 13.85;
+        const pz = smp.pos.z + tmpRight.z * side * 13.85;
 
-        const pylonHolder = new THREE.Group();
-        const pylon = cloneCentered(prefabs.pylon);
-        // Hide the repetitive inner VVV sign panel meshes BEFORE replacing materials so our 6 varied billboards sit proud & crisp!
-        pylon.traverse((child) => {
-          if (child instanceof THREE.Mesh && !Array.isArray(child.material) && child.material) {
-            const mName = (child.material.name || '').toLowerCase();
-            if (mName.includes('neon_magenta') || mName.includes('neon_amber') || mName.includes('neon_cyan')) {
-              child.visible = false;
-            }
-          }
-        });
-        applyMaterials(pylon, neonThemes[pIdx % neonThemes.length], false);
-        pylonHolder.add(pylon);
+        if (track.distanceToTrack(px, pz) < ROAD_HALF_WIDTH + 1.8) continue;
 
-        const board = new THREE.Mesh(billboardGeo, billboardMaterials[pIdx % billboardMaterials.length]);
-        board.position.set(0.85, 4.95, 0.0);
-        pylonHolder.add(board);
-
-        pylonHolder.position.set(pcx + side * 13.75, 0, pz);
-        pylonHolder.rotation.y = pyaw + (side < 0 ? 0.34 : -0.34 + Math.PI);
         const scale = 0.94 + (pIdx % 3) * 0.10;
-        pylonHolder.scale.setScalar(scale);
-        group.add(pylonHolder);
+        const rotY = smp.heading + (side < 0 ? 0.34 : -0.34 + Math.PI);
+
+        dummy.position.set(px, 0, pz);
+        dummy.rotation.set(0, rotY, 0);
+        dummy.scale.setScalar(scale);
+        dummy.updateMatrix();
+        const pylonMat = dummy.matrix.clone();
+        pylonMatrices.push(pylonMat);
+
+        const boardLocal = new THREE.Matrix4().makeTranslation(0.85, 4.95, 0);
+        boardBuckets[pIdx % billboardMaterials.length].push(new THREE.Matrix4().multiplyMatrices(pylonMat, boardLocal));
         pIdx++;
       }
     }
+
+    addInstancedPrefabGroup(group, pylonParts, pylonMatrices, (orig) => resolveThemedMat(orig, neonThemes[0], false));
+    boardBuckets.forEach((mats, bi) => {
+      if (mats.length === 0) return;
+      const inst = new THREE.InstancedMesh(billboardGeo, billboardMaterials[bi], mats.length);
+      mats.forEach((m, i) => inst.setMatrixAt(i, m));
+      inst.instanceMatrix.needsUpdate = true;
+      inst.frustumCulled = false;
+      group.add(inst);
+    });
   }
 
-  // === 6. Distant Glowing Expressway Traffic Tail-Light & Headlight Streaks ===
+  // 7. Distant Elevated Skyway Ambient Traffic Streaks (high above track so never confused with AI opponents!)
   const trafficGroup = new THREE.Group();
   trafficGroup.name = 'DistantTrafficLights';
-  const redTrafficTex = makeHaloTexture('rgba(255,40,70,0.95)', 'rgba(255,15,40,0.35)');
-  const amberTrafficTex = makeHaloTexture('rgba(255,235,190,0.92)', 'rgba(255,175,90,0.32)');
-  const redTrafficMat = new THREE.SpriteMaterial({ map: redTrafficTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.85 });
-  const warmTrafficMat = new THREE.SpriteMaterial({ map: amberTrafficTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.72 });
+  const redTrafficTex = makeHaloTexture('rgba(255,40,70,0.92)', 'rgba(255,15,40,0.32)');
+  const amberTrafficTex = makeHaloTexture('rgba(255,235,190,0.90)', 'rgba(255,175,90,0.30)');
+  const redTrafficMat = new THREE.SpriteMaterial({ map: redTrafficTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.72 });
+  const warmTrafficMat = new THREE.SpriteMaterial({ map: amberTrafficTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.62 });
 
-  interface TrafficCar { zOffset: number; lane: number; speed: number; sprites: THREE.Sprite[] }
-  const trafficCars: TrafficCar[] = [
-    { zOffset: -92, lane: 2.1, speed: -24, sprites: [] },
-    { zOffset: -135, lane: -5.5, speed: -28, sprites: [] },
-    { zOffset: -168, lane: 5.8, speed: -22, sprites: [] },
-    { zOffset: -208, lane: -2.2, speed: -26, sprites: [] },
-    { zOffset: -248, lane: 5.4, speed: -25, sprites: [] },
-    { zOffset: -118, lane: -8.6, speed: 22, sprites: [] },
-    { zOffset: -190, lane: -8.8, speed: 24, sprites: [] },
+  interface SkywayCar { sOff: number; lat: number; height: number; speed: number; sprites: THREE.Sprite[] }
+  const skywayCars: SkywayCar[] = [
+    { sOff: 95, lat: 36, height: 14.5, speed: 24, sprites: [] },
+    { sOff: 165, lat: -38, height: 16.0, speed: -26, sprites: [] },
+    { sOff: 230, lat: 40, height: 15.0, speed: 22, sprites: [] },
+    { sOff: 310, lat: -35, height: 14.2, speed: -25, sprites: [] },
   ];
-  for (const tc of trafficCars) {
-    const isOncoming = tc.speed > 0;
-    const mat = isOncoming ? warmTrafficMat : redTrafficMat;
+  for (const tc of skywayCars) {
+    const mat = tc.speed < 0 ? warmTrafficMat : redTrafficMat;
     for (const sideOff of [-0.72, 0.72]) {
       const sp = new THREE.Sprite(mat);
-      sp.scale.set(isOncoming ? 1.05 : 1.15, 0.65, 1);
+      sp.scale.set(1.05, 0.62, 1);
       sp.userData.sideOff = sideOff;
       trafficGroup.add(sp);
       tc.sprites.push(sp);
@@ -740,30 +870,39 @@ export async function buildKitbashCity(loader: GLTFLoader): Promise<CitySceneryR
   }
   group.add(trafficGroup);
 
-  // === 7. Elevated Boulevard Accent Lights (no pink inner-rim bleed on the car!) ===
-  const movingNeonCyan = new THREE.PointLight(0x00e0ff, 8.5, 36, 1.5);
-  const movingNeonMag = new THREE.PointLight(0xff2288, 4.2, 32, 1.7);
-  const movingLampWarm = new THREE.PointLight(0xffd296, 7.0, 32, 1.5);
+  // 8. Moving Boulevard Accent Lights following player around the closed loop
+  const movingNeonCyan = new THREE.PointLight(0x00e0ff, 8.5, 38, 1.5);
+  const movingNeonMag = new THREE.PointLight(0xff2288, 4.2, 34, 1.7);
+  const movingLampWarm = new THREE.PointLight(0xffd296, 7.0, 34, 1.5);
   group.add(movingNeonCyan, movingNeonMag, movingLampWarm);
 
-  const update = (time: number, carPos: THREE.Vector3) => {
+  const lPos = new THREE.Vector3();
+  const lTan = new THREE.Vector3();
+  const lRight = new THREE.Vector3();
+
+  const update = (time: number, carPos: THREE.Vector3, playerS: number) => {
     skylineRing.position.x = carPos.x;
     skylineRing.position.z = carPos.z;
 
-    const baseLampZ = Math.round(carPos.z / LAMP_SPACING) * LAMP_SPACING;
-    const zA = baseLampZ - LAMP_SPACING * 0.5;
-    const zB = baseLampZ - LAMP_SPACING * 1.05;
-    const zC = baseLampZ + LAMP_SPACING * 0.55;
+    const sA = track.wrapS(playerS + 18);
+    const sB = track.wrapS(playerS + 42);
+    const sC = track.wrapS(playerS - 14);
 
-    movingNeonCyan.position.set(getRoadCenterX(zA) - 10.5, 8.2, zA);
-    movingNeonMag.position.set(getRoadCenterX(zB) + 11.2, 8.6, zB);
-    movingLampWarm.position.set(getRoadCenterX(zC) + 8.5, 9.6, zC);
+    const smpA = track.sampleAtS(sA, lPos, lTan, lRight);
+    movingNeonCyan.position.set(smpA.pos.x - lRight.x * 10.5, 8.2, smpA.pos.z - lRight.z * 10.5);
 
-    for (const tc of trafficCars) {
-      const z = carPos.z + tc.zOffset + Math.sin(time * 0.35 + tc.zOffset) * 3.0;
-      const cx = getRoadCenterX(z);
+    const smpB = track.sampleAtS(sB, lPos, lTan, lRight);
+    movingNeonMag.position.set(smpB.pos.x + lRight.x * 11.2, 8.6, smpB.pos.z + lRight.z * 11.2);
+
+    const smpC = track.sampleAtS(sC, lPos, lTan, lRight);
+    movingLampWarm.position.set(smpC.pos.x + lRight.x * 8.5, 9.6, smpC.pos.z + lRight.z * 8.5);
+
+    for (const tc of skywayCars) {
+      const s = track.wrapS(playerS + tc.sOff + Math.sin(time * 0.4 + tc.sOff) * 8);
+      const smp = track.sampleAtS(s, lPos, lTan, lRight);
       for (const sp of tc.sprites) {
-        sp.position.set(cx + tc.lane + (sp.userData.sideOff as number), 0.72, z);
+        const lat = tc.lat + (sp.userData.sideOff as number);
+        sp.position.set(smp.pos.x + lRight.x * lat, tc.height, smp.pos.z + lRight.z * lat);
       }
     }
   };

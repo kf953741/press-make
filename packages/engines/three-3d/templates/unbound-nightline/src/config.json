@@ -3,6 +3,53 @@
   "playtestMode": "generic-interactive",
   "specs": [
     {
+      "key": "laps",
+      "label": "比赛圈数",
+      "type": "number",
+      "min": 1,
+      "max": 5,
+      "step": 1,
+      "defaultValue": 2,
+      "category": "difficulty"
+    },
+    {
+      "key": "aiDifficulty",
+      "label": "对手车强度",
+      "type": "number",
+      "min": 0.7,
+      "max": 1.25,
+      "step": 0.05,
+      "defaultValue": 1.0,
+      "category": "difficulty"
+    },
+    {
+      "key": "driftAssist",
+      "label": "弯道漂移辅助",
+      "type": "boolean",
+      "defaultValue": true,
+      "category": "feel"
+    },
+    {
+      "key": "nitroPower",
+      "label": "氮气推进倍率",
+      "type": "number",
+      "min": 0.7,
+      "max": 1.5,
+      "step": 0.05,
+      "defaultValue": 1.0,
+      "category": "feel"
+    },
+    {
+      "key": "roadWetness",
+      "label": "雨夜路面湿润度",
+      "type": "number",
+      "min": 0.3,
+      "max": 1.2,
+      "step": 0.05,
+      "defaultValue": 1.0,
+      "category": "presentation"
+    },
+    {
       "key": "reducedMotion",
       "label": "减少镜头抖动",
       "type": "boolean",
@@ -11,6 +58,11 @@
     }
   ],
   "values": {
+    "laps": 2,
+    "aiDifficulty": 1.0,
+    "driftAssist": true,
+    "nitroPower": 1.0,
+    "roadWetness": 1.0,
     "reducedMotion": false
   }
 }

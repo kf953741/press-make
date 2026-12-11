@@ -748,6 +748,8 @@ export interface UnboundVfxSystem {
   seedNitroShowcase: (car: CarState) => void;
   clearTrails: (car: CarState) => void;
   resizeOverlay: (w: number, h: number) => void;
+  setWingsVisible: (visible: boolean) => void;
+  emitImpactSparks: (origin: THREE.Vector3, awayDir: THREE.Vector3, count?: number) => void;
 }
 
 export function createUnboundVfxSystem(speedLinesCanvas: HTMLCanvasElement): UnboundVfxSystem {
@@ -1369,6 +1371,24 @@ export function createUnboundVfxSystem(speedLinesCanvas: HTMLCanvasElement): Unb
   };
 
   // === Main Per-Frame Update ===
+  let allowWings = true;
+  const setWingsVisible = (visible: boolean) => {
+    allowWings = visible;
+    if (!allowWings) wingGroup.visible = false;
+  };
+
+  const emitImpactSparks = (origin: THREE.Vector3, awayDir: THREE.Vector3, count = 10) => {
+    const o = origin.clone();
+    const v = new THREE.Vector3();
+    for (let i = 0; i < count; i++) {
+      const spd = 6 + Math.random() * 11;
+      v.copy(awayDir)
+        .multiplyScalar(spd * 0.6)
+        .add(new THREE.Vector3((Math.random() - 0.5) * 8, 1.5 + Math.random() * 4.5, (Math.random() - 0.5) * 8));
+      spawnSpark(o, v, i % 4 === 0);
+    }
+  };
+
   const update = (dt: number, time: number, car: CarState, camera: THREE.PerspectiveCamera) => {
     const safeDt = Math.min(dt, 0.05);
     const speedNorm = Math.min(car.speed / 78, 1.0);
@@ -1379,7 +1399,7 @@ export function createUnboundVfxSystem(speedLinesCanvas: HTMLCanvasElement): Unb
     wingSharedTime.value = time;
     wingSharedEnergy.value = THREE.MathUtils.lerp(wingSharedEnergy.value, nitroEnergy, Math.min(safeDt * 12, 1));
     const wingE = wingSharedEnergy.value;
-    wingGroup.visible = wingE > 0.03;
+    wingGroup.visible = allowWings && wingE > 0.03;
     if (wingGroup.visible) {
       const pop = 0.38 + 0.68 * Math.min(wingE * 1.15, 1.0);
       const beat = Math.sin(time * 13.0) * 0.06 * wingE;
@@ -1561,15 +1581,19 @@ export function createUnboundVfxSystem(speedLinesCanvas: HTMLCanvasElement): Unb
     skidL.update(safeDt, car.rearLeftWorld, car.right, car.driftAmount);
     skidR.update(safeDt, car.rearRightWorld, car.right, car.driftAmount);
 
-    // 9. Update Diagonal Night Rain
+    // 9. Update Diagonal Night Rain (360-degree heading-aware)
     const rArr = rainPosAttr.array as Float32Array;
     const camX = camera.position.x;
     const camZ = camera.position.z;
+    const rainWindX = tempBack.x * (car.speed * 0.25 + 3.0) - 1.8;
+    const rainWindZ = tempBack.z * (car.speed * 0.25 + 3.0) + 1.2;
+    const streakDx = -rainWindX * 0.04;
+    const streakDz = -rainWindZ * 0.04;
     for (let i = 0; i < RAIN_COUNT; i++) {
       const idx = i * 3;
       rainDropPos[idx + 1] -= rainDropSpd[i] * safeDt;
-      rainDropPos[idx] -= 2.2 * safeDt;
-      rainDropPos[idx + 2] += (car.speed * 0.25 + 3.0) * safeDt;
+      rainDropPos[idx] += rainWindX * safeDt;
+      rainDropPos[idx + 2] += rainWindZ * safeDt;
 
       while (rainDropPos[idx + 1] < 0) rainDropPos[idx + 1] += rainBounds.y;
       while (rainDropPos[idx] - camX < -rainBounds.x * 0.5) rainDropPos[idx] += rainBounds.x;
@@ -1584,9 +1608,9 @@ export function createUnboundVfxSystem(speedLinesCanvas: HTMLCanvasElement): Unb
       rArr[v] = x;
       rArr[v + 1] = y;
       rArr[v + 2] = z;
-      rArr[v + 3] = x + 0.11;
+      rArr[v + 3] = x + streakDx;
       rArr[v + 4] = y + 0.92;
-      rArr[v + 5] = z - 0.18;
+      rArr[v + 5] = z + streakDz;
     }
     rainPosAttr.needsUpdate = true;
 
@@ -1604,5 +1628,7 @@ export function createUnboundVfxSystem(speedLinesCanvas: HTMLCanvasElement): Unb
     seedNitroShowcase,
     clearTrails,
     resizeOverlay,
+    setWingsVisible,
+    emitImpactSparks,
   };
 }
