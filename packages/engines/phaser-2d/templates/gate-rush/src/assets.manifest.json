@@ -4,8 +4,8 @@
     {
       "slotId": "hero-trooper",
       "kind": "sprite",
-      "label": "蓝色军团士兵",
-      "adoptedHash": "60d62e18308f65cdde0d92cf58991d65d76984eaa23603341a0da235ef9f336c",
+      "label": "装甲军团士兵",
+      "adoptedHash": "a017f2d094a7816488c32a6755af904ef93dfb7513781ed1bd2f8349802e54e3",
       "adoptedPath": "assets/hero-trooper.png",
       "expectedWidth": 64,
       "expectedHeight": 64,
@@ -17,11 +17,11 @@
     {
       "slotId": "title-backdrop",
       "kind": "poster",
-      "label": "9:16 竖屏算术门海报",
-      "adoptedHash": "574d76af6c6e14000a38e602bb63c2a19d629681641d596f58a9cd004c93f42d",
+      "label": "9:16 竖屏算术军团海报",
+      "adoptedHash": "bf1d2881ac990a4ab4cf75b01d6f39e715a112a5d05ce534a2760352a1b0fdd7",
       "adoptedPath": "assets/title-backdrop.png",
-      "expectedWidth": 90,
-      "expectedHeight": 160,
+      "expectedWidth": 360,
+      "expectedHeight": 640,
       "maxAspectDelta": 0.25,
       "provenance": { "source": "procedural", "license": "MIT" }
     }
