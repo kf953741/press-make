@@ -2,28 +2,102 @@
   "schemaVersion": 1,
   "slots": [
     {
+      "slotId": "skybridge-bg",
+      "kind": "background",
+      "label": "黄昏云海黑曜石桥背景",
+      "adoptedHash": "aa90e097f1b1298097663f0792b605f7d032415d38c27b5cdba0ee1803ffaad4",
+      "adoptedPath": "assets/skybridge-bg.webp",
+      "expectedWidth": 720,
+      "expectedHeight": 1280,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
       "slotId": "hero-trooper",
       "kind": "sprite",
-      "label": "装甲军团士兵",
-      "adoptedHash": "a017f2d094a7816488c32a6755af904ef93dfb7513781ed1bd2f8349802e54e3",
+      "label": "瓷白蓝甲微缩枪兵",
+      "adoptedHash": "33c95a565c2d337e2a7b7383d3b6b4a8b113770b7e700d50e89743066d90450b",
       "adoptedPath": "assets/hero-trooper.png",
-      "expectedWidth": 64,
-      "expectedHeight": 64,
-      "maxAspectDelta": 0.15,
+      "expectedWidth": 78,
+      "expectedHeight": 160,
+      "maxAspectDelta": 0.2,
       "hitbox": { "unit": "world", "width": 24, "height": 24, "offsetX": 0, "offsetY": 0 },
-      "anchor": { "origin": "center", "x": 0.5, "y": 0.5 },
-      "provenance": { "source": "procedural", "license": "MIT" }
+      "anchor": { "origin": "bottom-center", "x": 0.5, "y": 0.88 },
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "enemy-trooper",
+      "kind": "sprite",
+      "label": "暗红黑曜装甲敌军",
+      "adoptedHash": "d3afb16714dadee73027ab3f3c42dc87e793ab3c2934333366470672801f8b01",
+      "adoptedPath": "assets/enemy-trooper.png",
+      "expectedWidth": 106,
+      "expectedHeight": 184,
+      "maxAspectDelta": 0.2,
+      "hitbox": { "unit": "world", "width": 32, "height": 32, "offsetX": 0, "offsetY": 0 },
+      "anchor": { "origin": "bottom-center", "x": 0.5, "y": 0.9 },
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "titan-boss",
+      "kind": "sprite",
+      "label": "黑曜黄铜巨神 Boss",
+      "adoptedHash": "98fde3a676770d38ed50e128f6ffc10c98c0c9b719205cda4d6b5616f018d5a3",
+      "adoptedPath": "assets/titan-boss.png",
+      "expectedWidth": 298,
+      "expectedHeight": 400,
+      "maxAspectDelta": 0.2,
+      "hitbox": { "unit": "world", "width": 124, "height": 72, "offsetX": 0, "offsetY": 0 },
+      "anchor": { "origin": "bottom-center", "x": 0.5, "y": 0.92 },
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "tactical-barrel",
+      "kind": "sprite",
+      "label": "黑曜黄铜战术炸药桶",
+      "adoptedHash": "7bbd05ec15ab3724c0e2a5b0a512377ffff89e07574d9bf7ad5a332f110dc734",
+      "adoptedPath": "assets/tactical-barrel.png",
+      "expectedWidth": 80,
+      "expectedHeight": 128,
+      "maxAspectDelta": 0.2,
+      "hitbox": { "unit": "world", "width": 28, "height": 28, "offsetX": 0, "offsetY": 0 },
+      "anchor": { "origin": "bottom-center", "x": 0.5, "y": 0.88 },
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
     },
     {
       "slotId": "title-backdrop",
       "kind": "poster",
-      "label": "9:16 竖屏算术军团海报",
-      "adoptedHash": "bf1d2881ac990a4ab4cf75b01d6f39e715a112a5d05ce534a2760352a1b0fdd7",
+      "label": "9:16 黄昏云海黑曜石桥海报",
+      "adoptedHash": "269bfe5abf9ca01e5e2de8a58559afaa1c4eac480252dc59e724451234d7cf16",
       "adoptedPath": "assets/title-backdrop.png",
       "expectedWidth": 360,
       "expectedHeight": 640,
       "maxAspectDelta": 0.25,
-      "provenance": { "source": "procedural", "license": "MIT" }
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
     }
   ]
 }
