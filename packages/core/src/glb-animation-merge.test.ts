@@ -541,4 +541,260 @@ describe("Zero-Blender multi-clip GLB animation merging & Draco equivalence", ()
     }
     expect(Number(zUpArr[1]!)).toBeCloseTo(0.02, 4);
   });
+
+  it("P1-A: preserves CUBICSPLINE root rotation zero tangents and non-unit tangent norms without normalizing tangents during Armature compensation", async () => {
+    const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
+    const s = Math.SQRT1_2;
+
+    // Base: Y-up identity Armature -> bone_0 -> bone_1
+    const baseDoc = new Document();
+    const baseBuf = baseDoc.createBuffer("b");
+    const baseRoot = baseDoc.createNode("bone_0").setTranslation([0, 0.5, 0]);
+    const baseChild = baseDoc.createNode("bone_1").setTranslation([0, 0.2, 0]);
+    baseRoot.addChild(baseChild);
+    const baseArmature = baseDoc.createNode("Armature").addChild(baseRoot);
+    const baseSkin = baseDoc.createSkin("Skin").addJoint(baseRoot).addJoint(baseChild);
+    const posAcc = baseDoc.createAccessor().setType("VEC3").setArray(new Float32Array([0, 0, 0, 0.1, 0, 0, 0, 0.7, 0])).setBuffer(baseBuf);
+    const jntAcc = baseDoc.createAccessor().setType("VEC4").setArray(new Uint16Array([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])).setBuffer(baseBuf);
+    const wtsAcc = baseDoc.createAccessor().setType("VEC4").setArray(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])).setBuffer(baseBuf);
+    baseArmature.addChild(
+      baseDoc.createNode("mesh").setMesh(
+        baseDoc.createMesh("m").addPrimitive(
+          baseDoc.createPrimitive().setAttribute("POSITION", posAcc).setAttribute("JOINTS_0", jntAcc).setAttribute("WEIGHTS_0", wtsAcc),
+        ),
+      ).setSkin(baseSkin),
+    );
+    baseDoc.createScene("S").addChild(baseArmature);
+    const baseBytes = await io.writeBinary(baseDoc);
+
+    // Donor: Armature rotated +90deg X, bone_0 has CUBICSPLINE rotation with zero in-tangent [0,0,0,0]
+    // and non-unit out-tangent [0.2, 0, 0, 0.2] (norm = sqrt(0.08) ≈ 0.2828427).
+    const donorDoc = new Document();
+    const dBuf = donorDoc.createBuffer("b");
+    const dRoot = donorDoc.createNode("bone_0").setTranslation([0, 0, -0.5]).setRotation([-s, 0, 0, s]);
+    const dChild = donorDoc.createNode("bone_1").setTranslation([0, 0.2, 0]);
+    dRoot.addChild(dChild);
+    const dArmature = donorDoc.createNode("Armature").setRotation([s, 0, 0, s]).addChild(dRoot);
+    donorDoc.createSkin("Skin").addJoint(dRoot).addJoint(dChild);
+    donorDoc.createScene("S").addChild(dArmature);
+
+    const tAcc = donorDoc.createAccessor().setType("SCALAR").setArray(new Float32Array([0, 1])).setBuffer(dBuf);
+    const tangentNorm = Math.hypot(0.2, 0, 0, 0.2); // ≈ 0.2828427
+    const cubicRotVals = new Float32Array([
+      // frame 0: inTangent (zero), value (-90deg X), outTangent (norm ~0.283)
+      0, 0, 0, 0,
+      -s, 0, 0, s,
+      0.2, 0, 0, 0.2,
+      // frame 1: inTangent (norm ~0.283), value (-90deg X), outTangent (zero)
+      -0.2, 0, 0, 0.2,
+      -s, 0, 0, s,
+      0, 0, 0, 0,
+    ]);
+    const rotAcc = donorDoc.createAccessor().setType("VEC4").setArray(cubicRotVals).setBuffer(dBuf);
+    const anim = donorDoc.createAnimation("cubic_spin");
+    const samp = donorDoc.createAnimationSampler().setInput(tAcc).setOutput(rotAcc).setInterpolation("CUBICSPLINE");
+    anim.addSampler(samp).addChannel(donorDoc.createAnimationChannel().setTargetNode(dRoot).setTargetPath("rotation").setSampler(samp));
+    const donorBytes = await io.writeBinary(donorDoc);
+
+    const merged = await mergeGlbAnimations({
+      baseRiggedBytes: baseBytes,
+      donors: [{ clipName: "cubic_spin", bytes: donorBytes }],
+    });
+
+    const outDoc = await io.readBinary(merged.bytes);
+    const outArr = outDoc
+      .getRoot()
+      .listAnimations()[0]!
+      .listChannels()
+      .find((c) => c.getTargetNode()?.getName() === "bone_0" && c.getTargetPath() === "rotation")!
+      .getSampler()!
+      .getOutput()!
+      .getArray()!;
+
+    // Helper: slice 4-component tuple k
+    const q = (idx: number): [number, number, number, number] => [
+      Number(outArr[idx * 4]!),
+      Number(outArr[idx * 4 + 1]!),
+      Number(outArr[idx * 4 + 2]!),
+      Number(outArr[idx * 4 + 3]!),
+    ];
+    const norm4 = (v: readonly [number, number, number, number]) => Math.hypot(v[0], v[1], v[2], v[3]);
+
+    // Frame 0 in-tangent (idx 0) MUST stay exact zero [0, 0, 0, 0] (NEVER normalized to [0,0,0,1]!)
+    expect(q(0)).toEqual([0, 0, 0, 0]);
+    // Frame 0 value (idx 1): (+90X) * (-90X) = identity unit quaternion [0, 0, 0, 1]
+    expect(q(1)[0]).toBeCloseTo(0, 5);
+    expect(q(1)[1]).toBeCloseTo(0, 5);
+    expect(q(1)[2]).toBeCloseTo(0, 5);
+    expect(q(1)[3]).toBeCloseTo(1, 5);
+    expect(norm4(q(1))).toBeCloseTo(1, 5);
+    // Frame 0 out-tangent (idx 2): (+90X) * [0.2, 0, 0, 0.2] = [0.2*sqrt(2), 0, 0, 0], norm strictly preserved (~0.28284)!
+    expect(norm4(q(2))).toBeCloseTo(tangentNorm, 5);
+    expect(q(2)[0]).toBeCloseTo(tangentNorm, 5);
+    expect(q(2)[1]).toBeCloseTo(0, 5);
+    expect(q(2)[2]).toBeCloseTo(0, 5);
+    expect(q(2)[3]).toBeCloseTo(0, 5);
+
+    // Frame 1 in-tangent (idx 3): (+90X) * [-0.2, 0, 0, 0.2] = [0, 0, 0, 0.2*sqrt(2)], norm strictly preserved (~0.28284)!
+    expect(norm4(q(3))).toBeCloseTo(tangentNorm, 5);
+    expect(q(3)[0]).toBeCloseTo(0, 5);
+    expect(q(3)[3]).toBeCloseTo(tangentNorm, 5);
+    // Frame 1 value (idx 4): unit identity [0, 0, 0, 1]
+    expect(norm4(q(4))).toBeCloseTo(1, 5);
+    expect(q(4)[3]).toBeCloseTo(1, 5);
+    // Frame 1 out-tangent (idx 5): exact zero [0, 0, 0, 0]
+    expect(q(5)).toEqual([0, 0, 0, 0]);
+  });
+
+  it("P1-B: isolates per-root ancestor similarity transforms across multi-root dual-layer containers and preserves legitimate same-skeleton first-frame child bone translations", async () => {
+    const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
+
+    // Case 1: Two distinct skeleton roots, each under a dual-layer parent container (Outer -> Inner -> root).
+    // Root A donor has cumulative 0.1x scale (OuterA=0.5, InnerA=0.2); Root B donor has cumulative 1.0x scale (OuterB=1, InnerB=1).
+    // Both roots must output 1.0m (and children 0.5m) with ZERO cross-root scale contamination!
+    const buildMultiRootDoc = (donorMode: boolean, badOuterBNonUniform = false) => {
+      const doc = new Document();
+      const buf = doc.createBuffer("b");
+      const scaleA = donorMode ? 10 : 1;
+      const rootA = doc.createNode("root_a").setTranslation([0, 1 * scaleA, 0]);
+      const childA = doc.createNode("child_a").setTranslation([0, 0.5 * scaleA, 0]);
+      rootA.addChild(childA);
+      const innerA = doc.createNode("InnerA").setScale(donorMode ? [0.2, 0.2, 0.2] : [1, 1, 1]).addChild(rootA);
+      const outerA = doc.createNode("OuterA").setScale(donorMode ? [0.5, 0.5, 0.5] : [1, 1, 1]).addChild(innerA);
+
+      const rootB = doc.createNode("root_b").setTranslation([0, 1, 0]);
+      const childB = doc.createNode("child_b").setTranslation([0, 0.5, 0]);
+      rootB.addChild(childB);
+      const innerB = doc.createNode("InnerB").setScale([1, 1, 1]).addChild(rootB);
+      const outerB = doc.createNode("OuterB")
+        .setScale(badOuterBNonUniform ? [1, 2, 1] : [1, 1, 1])
+        .addChild(innerB);
+
+      const skinA = doc.createSkin("SkinA").addJoint(rootA).addJoint(childA);
+      const skinB = doc.createSkin("SkinB").addJoint(rootB).addJoint(childB);
+      const scene = doc.createScene("S").addChild(outerA).addChild(outerB);
+
+      if (!donorMode) {
+        const mkMesh = (name: string, skin: ReturnType<Document["createSkin"]>) => {
+          const p = doc.createAccessor().setType("VEC3").setArray(new Float32Array([0, 0, 0, 0.1, 0, 0, 0, 1, 0])).setBuffer(buf);
+          const j = doc.createAccessor().setType("VEC4").setArray(new Uint16Array([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])).setBuffer(buf);
+          const w = doc.createAccessor().setType("VEC4").setArray(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])).setBuffer(buf);
+          return doc.createNode(name).setMesh(
+            doc.createMesh(name).addPrimitive(
+              doc.createPrimitive().setAttribute("POSITION", p).setAttribute("JOINTS_0", j).setAttribute("WEIGHTS_0", w),
+            ),
+          ).setSkin(skin);
+        };
+        scene.addChild(mkMesh("mesh_a", skinA));
+        scene.addChild(mkMesh("mesh_b", skinB));
+      } else {
+        const times = doc.createAccessor().setType("SCALAR").setArray(new Float32Array([0, 1])).setBuffer(buf);
+        const anim = doc.createAnimation("dual_roots");
+        const addT = (node: ReturnType<Document["createNode"]>, y0: number, y1: number) => {
+          const out = doc.createAccessor().setType("VEC3").setArray(new Float32Array([0, y0, 0, 0, y1, 0])).setBuffer(buf);
+          const s = doc.createAnimationSampler().setInput(times).setOutput(out);
+          anim.addSampler(s).addChannel(doc.createAnimationChannel().setTargetNode(node).setTargetPath("translation").setSampler(s));
+        };
+        // Donor Root A is under 0.1x -> 10m = 1.0m world; Child A 5m = 0.5m world
+        addT(rootA, 10, 12);
+        addT(childA, 5, 5);
+        // Donor Root B is under 1.0x -> 1m = 1.0m world; Child B 0.5m = 0.5m world
+        addT(rootB, 1, 1.2);
+        addT(childB, 0.5, 0.5);
+      }
+      return doc;
+    };
+
+    const multiBaseBytes = await io.writeBinary(buildMultiRootDoc(false));
+    const multiDonorBytes = await io.writeBinary(buildMultiRootDoc(true));
+
+    const mergedMulti = await mergeGlbAnimations({
+      baseRiggedBytes: multiBaseBytes,
+      donors: [{ clipName: "dual_roots", bytes: multiDonorBytes }],
+    });
+    const outMultiDoc = await io.readBinary(mergedMulti.bytes);
+    const outAnim = outMultiDoc.getRoot().listAnimations()[0]!;
+    const readTrans = (name: string) =>
+      Array.from(
+        outAnim
+          .listChannels()
+          .find((c) => c.getTargetNode()?.getName() === name && c.getTargetPath() === "translation")!
+          .getSampler()!
+          .getOutput()!
+          .getArray()!,
+      );
+
+    // Root A: 10m * 0.1 = 1.0m -> 1.2m; Child A: 5m * 0.1 = 0.5m
+    expect(readTrans("root_a")[1]).toBeCloseTo(1.0, 4);
+    expect(readTrans("root_a")[4]).toBeCloseTo(1.2, 4);
+    expect(readTrans("child_a")[1]).toBeCloseTo(0.5, 4);
+    // Root B: MUST stay 1.0m -> 1.2m (NOT 0.1m!); Child B: MUST stay 0.5m (NOT 0.05m!)
+    expect(readTrans("root_b")[1]).toBeCloseTo(1.0, 4);
+    expect(readTrans("root_b")[4]).toBeCloseTo(1.2, 4);
+    expect(readTrans("child_b")[1]).toBeCloseTo(0.5, 4);
+
+    // Non-uniform scale on grandparent OuterB must still fail closed!
+    const badNonUniformDonor = await io.writeBinary(buildMultiRootDoc(true, true));
+    await expect(
+      mergeGlbAnimations({
+        baseRiggedBytes: multiBaseBytes,
+        donors: [{ clipName: "dual_roots", bytes: badNonUniformDonor }],
+      }),
+    ).rejects.toThrow(/scale mismatch/i);
+
+    // Case 2: Same skeleton (zero Armature mismatch) with legitimate non-zero first-frame child bone translations
+    // on two child bones -> MUST NOT trigger false scale-mismatch rejection or rescale the offsets!
+    const sameBaseDoc = new Document();
+    const sBuf = sameBaseDoc.createBuffer("b");
+    const sRoot = sameBaseDoc.createNode("hips").setTranslation([0, 0.9, 0]);
+    const sChild1 = sameBaseDoc.createNode("spine").setTranslation([0, 0.2, 0]);
+    const sChild2 = sameBaseDoc.createNode("head").setTranslation([0, 0.15, 0]);
+    sRoot.addChild(sChild1);
+    sChild1.addChild(sChild2);
+    const sSkin = sameBaseDoc.createSkin("Skin").addJoint(sRoot).addJoint(sChild1).addJoint(sChild2);
+    const sp = sameBaseDoc.createAccessor().setType("VEC3").setArray(new Float32Array([0, 0, 0, 0.1, 0, 0, 0, 1.3, 0])).setBuffer(sBuf);
+    const sj = sameBaseDoc.createAccessor().setType("VEC4").setArray(new Uint16Array([0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0])).setBuffer(sBuf);
+    const sw = sameBaseDoc.createAccessor().setType("VEC4").setArray(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])).setBuffer(sBuf);
+    sameBaseDoc.createScene("S").addChild(sRoot).addChild(
+      sameBaseDoc.createNode("mesh").setMesh(
+        sameBaseDoc.createMesh("m").addPrimitive(
+          sameBaseDoc.createPrimitive().setAttribute("POSITION", sp).setAttribute("JOINTS_0", sj).setAttribute("WEIGHTS_0", sw),
+        ),
+      ).setSkin(sSkin),
+    );
+    const sameBaseBytes = await io.writeBinary(sameBaseDoc);
+
+    const sameDonorDoc = await io.readBinary(sameBaseBytes);
+    const sdBuf = sameDonorDoc.getRoot().listBuffers()[0]!;
+    const sdChild1 = sameDonorDoc.getRoot().listNodes().find((n) => n.getName() === "spine")!;
+    const sdChild2 = sameDonorDoc.getRoot().listNodes().find((n) => n.getName() === "head")!;
+    const sdTimes = sameDonorDoc.createAccessor().setType("SCALAR").setArray(new Float32Array([0, 0.5, 1.0])).setBuffer(sdBuf);
+    const sdAnim = sameDonorDoc.createAnimation("stretch_pose");
+    const c1Vals = new Float32Array([0.05, 0.45, 0.10, 0.0, 0.20, 0.0, 0.05, 0.45, 0.10]);
+    const c2Vals = new Float32Array([-0.04, 0.36, 0.08, 0.0, 0.15, 0.0, -0.04, 0.36, 0.08]);
+    const s1 = sameDonorDoc.createAnimationSampler().setInput(sdTimes).setOutput(sameDonorDoc.createAccessor().setType("VEC3").setArray(c1Vals).setBuffer(sdBuf));
+    const s2 = sameDonorDoc.createAnimationSampler().setInput(sdTimes).setOutput(sameDonorDoc.createAccessor().setType("VEC3").setArray(c2Vals).setBuffer(sdBuf));
+    sdAnim
+      .addSampler(s1).addChannel(sameDonorDoc.createAnimationChannel().setTargetNode(sdChild1).setTargetPath("translation").setSampler(s1))
+      .addSampler(s2).addChannel(sameDonorDoc.createAnimationChannel().setTargetNode(sdChild2).setTargetPath("translation").setSampler(s2));
+    const sameDonorBytes = await io.writeBinary(sameDonorDoc);
+
+    const mergedStretch = await mergeGlbAnimations({
+      baseRiggedBytes: sameBaseBytes,
+      donors: [{ clipName: "stretch_pose", bytes: sameDonorBytes }],
+    });
+    const outStretchDoc = await io.readBinary(mergedStretch.bytes);
+    const outStretchAnim = outStretchDoc.getRoot().listAnimations()[0]!;
+    const outC1 = Array.from(
+      outStretchAnim.listChannels().find((c) => c.getTargetNode()?.getName() === "spine")!.getSampler()!.getOutput()!.getArray()!,
+    );
+    const outC2 = Array.from(
+      outStretchAnim.listChannels().find((c) => c.getTargetNode()?.getName() === "head")!.getSampler()!.getOutput()!.getArray()!,
+    );
+    // Exact legitimate first-frame offsets preserved verbatim (NOT rejected or rescaled!)
+    for (let i = 0; i < c1Vals.length; i++) {
+      expect(outC1[i]).toBeCloseTo(c1Vals[i]!, 5);
+      expect(outC2[i]).toBeCloseTo(c2Vals[i]!, 5);
+    }
+  });
 });

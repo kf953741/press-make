@@ -79,13 +79,17 @@ function quatNormalize(q: Quat): Quat {
   return [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
 }
 
-function quatMultiply(a: Quat, b: Quat): Quat {
-  return quatNormalize([
+function quatMultiplyRaw(a: Quat, b: Quat): Quat {
+  return [
     a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
     a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
     a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
     a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-  ]);
+  ];
+}
+
+function quatMultiply(a: Quat, b: Quat): Quat {
+  return quatNormalize(quatMultiplyRaw(a, b));
 }
 
 function quatConjugate(q: Quat): Quat {
@@ -317,14 +321,15 @@ function ibmMatricesCompatible(
   return true;
 }
 
-interface RootSimilarityContext {
+interface SkeletonRootTransform {
+  readonly rootBase: GltfNode;
+  readonly rootDonor: GltfNode;
   readonly hasRootMismatch: boolean;
+  readonly hasAncestorUniformTransform: boolean;
   readonly relRot: Quat;
   readonly relScale: number;
   readonly relTrans: Vec3;
-  readonly matchedRootBase: GltfNode | undefined;
-  readonly baseSkeletonRoots: ReadonlySet<GltfNode>;
-  readonly baseParentMap: ReadonlyMap<GltfNode, GltfNode | null>;
+  readonly hasRootTranslationChannel: boolean;
 }
 
 function assertBindPoseSpatialCompatibility(
@@ -333,11 +338,10 @@ function assertBindPoseSpatialCompatibility(
   donorIbm: Float32Array | undefined,
   baseIbm: Float32Array | undefined,
   clipLabel: string,
-  rootCtx: RootSimilarityContext,
+  rootTransform: SkeletonRootTransform,
   isRootTarget: boolean,
-  hasRootTranslationChannel: boolean,
 ): void {
-  if (!rootCtx.hasRootMismatch) {
+  if (!rootTransform.hasRootMismatch) {
     assertNodeLocalRotationScaleCompatible(donorNode, baseNode, "node", clipLabel);
     const dt = donorNode.getTranslation();
     const bt = baseNode.getTranslation();
@@ -361,7 +365,7 @@ function assertBindPoseSpatialCompatibility(
 
   const dq = donorNode.getRotation() as Quat;
   const bq = baseNode.getRotation() as Quat;
-  const effectiveDonorRot = isRootTarget ? quatMultiply(rootCtx.relRot, dq) : dq;
+  const effectiveDonorRot = isRootTarget ? quatMultiply(rootTransform.relRot, dq) : dq;
   if (quatAngleDiff(effectiveDonorRot, bq) > 0.05) {
     throw new Error(
       `Donor clip "${clipLabel}" bind-pose rotation/axis mismatch on node "${donorNode.getName()}"`,
@@ -379,14 +383,22 @@ function assertBindPoseSpatialCompatibility(
     }
   }
 
-  if (!isRootTarget || !hasRootTranslationChannel) {
+  if (!isRootTarget || !rootTransform.hasRootTranslationChannel) {
     const dt = donorNode.getTranslation();
     const bt = baseNode.getTranslation();
-    const scaledT: Vec3 = [dt[0] * rootCtx.relScale, dt[1] * rootCtx.relScale, dt[2] * rootCtx.relScale];
+    const scaledT: Vec3 = [
+      dt[0] * rootTransform.relScale,
+      dt[1] * rootTransform.relScale,
+      dt[2] * rootTransform.relScale,
+    ];
     const mappedDt: Vec3 = isRootTarget
       ? (() => {
-          const rv = rotateVecByQuat(scaledT, rootCtx.relRot);
-          return [rv[0] + rootCtx.relTrans[0], rv[1] + rootCtx.relTrans[1], rv[2] + rootCtx.relTrans[2]];
+          const rv = rotateVecByQuat(scaledT, rootTransform.relRot);
+          return [
+            rv[0] + rootTransform.relTrans[0],
+            rv[1] + rootTransform.relTrans[1],
+            rv[2] + rootTransform.relTrans[2],
+          ];
         })()
       : scaledT;
     const dist = Math.hypot(mappedDt[0] - bt[0], mappedDt[1] - bt[1], mappedDt[2] - bt[2]);
@@ -402,8 +414,8 @@ function assertBindPoseSpatialCompatibility(
   }
 
   if (donorIbm && baseIbm) {
-    const invScale = rootCtx.relScale > 1e-8 ? 1 / rootCtx.relScale : 1;
-    const relMat = quatToMat4(rootCtx.relRot, rootCtx.relTrans, rootCtx.relScale);
+    const invScale = rootTransform.relScale > 1e-8 ? 1 / rootTransform.relScale : 1;
+    const relMat = quatToMat4(rootTransform.relRot, rootTransform.relTrans, rootTransform.relScale);
     const invScaleMat = quatToMat4([0, 0, 0, 1], [0, 0, 0], invScale);
     const expectedArmatureLocalIbm = mat4Multiply(invScaleMat, mat4Multiply(baseIbm, relMat));
     if (!ibmMatricesCompatible(donorIbm, baseIbm) && !ibmMatricesCompatible(donorIbm, expectedArmatureLocalIbm)) {
@@ -416,7 +428,9 @@ function assertBindPoseSpatialCompatibility(
 
 interface ResolvedDonorMapping {
   readonly nodeMap: Map<GltfNode, GltfNode>;
-  readonly rootCtx: RootSimilarityContext;
+  readonly rootTransformByBaseNode: ReadonlyMap<GltfNode, SkeletonRootTransform>;
+  readonly baseSkeletonRoots: ReadonlySet<GltfNode>;
+  readonly baseParentMap: ReadonlyMap<GltfNode, GltfNode | null>;
 }
 
 function buildStrictBaseNodeResolver(baseDoc: Document) {
@@ -521,97 +535,223 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
       reverseMap.set(chosen, donorNode);
     }
 
-    // Compute relative similarity transform between donor's skeleton root parent (e.g. Z-up 0.1x Armature)
-    // and baseDoc's skeleton root parent, plus fallback child bone translation length ratio.
-    let relRot: Quat = [0, 0, 0, 1];
-    let relScale = 1;
-    let relTrans: Vec3 = [0, 0, 0];
-    let hasRootMismatch = false;
-    let hasAncestorUniformTransform = false;
-    let matchedRootBase: GltfNode | undefined;
-    let matchedRootDonor: GltfNode | undefined;
-    for (const [dNode, bNode] of map) {
-      if (baseSkeletonRoots.has(bNode) || donorSkeletonRoots.has(dNode)) {
-        matchedRootBase = bNode;
-        matchedRootDonor = dNode;
-        break;
+    // Resolve each mapped node's owning skeleton/subtree root independently so multiple skeletons or
+    // animated root hierarchies under distinct parent containers never contaminate each other's scale/rotation.
+    const findOwningRootPair = (
+      donorNode: GltfNode,
+      baseNode: GltfNode,
+    ): { rootBase: GltfNode; rootDonor: GltfNode } => {
+      let curBase = baseNode;
+      let curDonor: GltfNode | null = donorNode;
+      const seenBase = new Set<GltfNode>();
+
+      if (baseSkinJointSet.has(baseNode)) {
+        while (!seenBase.has(curBase) && !baseSkeletonRoots.has(curBase)) {
+          seenBase.add(curBase);
+          const nextBase = baseParentMap.get(curBase) ?? null;
+          if (!nextBase || !baseSkinJointSet.has(nextBase)) break;
+          curBase = nextBase;
+          curDonor = reverseMap.get(curBase) ?? (curDonor ? (donorParentMap.get(curDonor) ?? null) : null);
+        }
+      } else {
+        while (!seenBase.has(curBase)) {
+          seenBase.add(curBase);
+          const nextBase = baseParentMap.get(curBase) ?? null;
+          if (!nextBase) break;
+          if (baseSkinJointSet.has(nextBase)) {
+            curBase = nextBase;
+            curDonor = reverseMap.get(curBase) ?? (curDonor ? (donorParentMap.get(curDonor) ?? null) : null);
+            while (!seenBase.has(curBase) && !baseSkeletonRoots.has(curBase)) {
+              seenBase.add(curBase);
+              const jointParent = baseParentMap.get(curBase) ?? null;
+              if (!jointParent || !baseSkinJointSet.has(jointParent)) break;
+              curBase = jointParent;
+              curDonor = reverseMap.get(curBase) ?? (curDonor ? (donorParentMap.get(curDonor) ?? null) : null);
+            }
+            break;
+          }
+          if (!reverseMap.has(nextBase)) break;
+          curBase = nextBase;
+          curDonor = reverseMap.get(curBase) ?? (curDonor ? (donorParentMap.get(curDonor) ?? null) : null);
+        }
+      }
+
+      let rootDonor = reverseMap.get(curBase) ?? curDonor;
+      const rootBaseNorm = cleanBoneKey(curBase.getName().trim());
+      if (
+        !rootDonor ||
+        (rootBaseNorm && cleanBoneKey(rootDonor.getName().trim()) !== rootBaseNorm)
+      ) {
+        let walkDonor: GltfNode | null = donorNode;
+        const seenDonor = new Set<GltfNode>();
+        let matchedByName: GltfNode | null = null;
+        let matchedBySkeletonRoot: GltfNode | null = null;
+        while (walkDonor && !seenDonor.has(walkDonor)) {
+          seenDonor.add(walkDonor);
+          if (rootBaseNorm && cleanBoneKey(walkDonor.getName().trim()) === rootBaseNorm) {
+            matchedByName = walkDonor;
+            break;
+          }
+          if (donorSkeletonRoots.has(walkDonor)) {
+            matchedBySkeletonRoot = walkDonor;
+          }
+          walkDonor = donorParentMap.get(walkDonor) ?? null;
+        }
+        rootDonor = matchedByName ?? matchedBySkeletonRoot ?? rootDonor ?? donorNode;
+      }
+
+      return { rootBase: curBase, rootDonor };
+    };
+
+    const rootPairByBaseNode = new Map<GltfNode, { rootBase: GltfNode; rootDonor: GltfNode }>();
+    const membersByRootBase = new Map<GltfNode, { rootDonor: GltfNode; members: Array<[GltfNode, GltfNode]> }>();
+    for (const [dNode, bNode] of map.entries()) {
+      const pair = findOwningRootPair(dNode, bNode);
+      rootPairByBaseNode.set(bNode, pair);
+      let group = membersByRootBase.get(pair.rootBase);
+      if (!group) {
+        group = { rootDonor: pair.rootDonor, members: [] };
+        membersByRootBase.set(pair.rootBase, group);
+      }
+      group.members.push([dNode, bNode]);
+    }
+
+    const rootsWithTranslationChannel = new Set<GltfNode>();
+    for (const ch of sourceChannels) {
+      if (ch.getTargetPath() !== "translation") continue;
+      const dNode = ch.getTargetNode();
+      const bNode = dNode ? map.get(dNode) : undefined;
+      if (!bNode) continue;
+      const owner = rootPairByBaseNode.get(bNode);
+      if (owner && bNode === owner.rootBase) {
+        rootsWithTranslationChannel.add(owner.rootBase);
       }
     }
-    if (matchedRootBase && matchedRootDonor) {
-      const baseAnc = getAncestorSimilarityTransform(matchedRootBase, baseParentMap);
-      const donorAnc = getAncestorSimilarityTransform(matchedRootDonor, donorParentMap);
+
+    // Compute per-skeleton relative similarity transform strictly from ancestor world transforms
+    // and bind-pose/IBM evidence (NEVER from animation keyframe values!).
+    const transformByRootBase = new Map<GltfNode, SkeletonRootTransform>();
+    for (const [rootBase, group] of membersByRootBase.entries()) {
+      const { rootDonor, members } = group;
+      const baseAnc = getAncestorSimilarityTransform(rootBase, baseParentMap);
+      const donorAnc = getAncestorSimilarityTransform(rootDonor, donorParentMap);
+      const uniformAncestors = baseAnc.uniformScale && donorAnc.uniformScale;
+      if (!uniformAncestors) {
+        const baseChainNodes: GltfNode[] = [];
+        for (let c = baseParentMap.get(rootBase) ?? null; c; c = baseParentMap.get(c) ?? null) {
+          baseChainNodes.push(c);
+        }
+        const donorChainNodes: GltfNode[] = [];
+        for (let c = donorParentMap.get(rootDonor) ?? null; c; c = donorParentMap.get(c) ?? null) {
+          donorChainNodes.push(c);
+        }
+        if (baseChainNodes.length !== donorChainNodes.length) {
+          throw new Error(
+            `Donor clip "${clipLabel}" non-uniform ancestor scale mismatch for root "${rootDonor.getName()}"`,
+          );
+        }
+        for (let i = 0; i < baseChainNodes.length; i++) {
+          assertNodeLocalRotationScaleCompatible(donorChainNodes[i]!, baseChainNodes[i]!, "parent", clipLabel);
+        }
+      }
       const invBaseRot = quatConjugate(baseAnc.rotation);
-      relRot = quatMultiply(invBaseRot, donorAnc.rotation);
-      relScale = donorAnc.scale / (baseAnc.scale > 1e-8 ? baseAnc.scale : 1);
+      const relRot: Quat = uniformAncestors ? quatMultiply(invBaseRot, donorAnc.rotation) : [0, 0, 0, 1];
+      let relScale = uniformAncestors
+        ? donorAnc.scale / (baseAnc.scale > 1e-8 ? baseAnc.scale : 1)
+        : 1;
       const baseScaleSafe = baseAnc.scale > 1e-8 ? baseAnc.scale : 1;
       const diffT: Vec3 = [
         donorAnc.translation[0] - baseAnc.translation[0],
         donorAnc.translation[1] - baseAnc.translation[1],
         donorAnc.translation[2] - baseAnc.translation[2],
       ];
-      relTrans = rotateVecByQuat(
-        [
-          diffT[0] / baseScaleSafe,
-          diffT[1] / baseScaleSafe,
-          diffT[2] / baseScaleSafe,
-        ],
-        invBaseRot,
-      );
+      const relTrans: Vec3 = uniformAncestors
+        ? rotateVecByQuat(
+            [
+              diffT[0] / baseScaleSafe,
+              diffT[1] / baseScaleSafe,
+              diffT[2] / baseScaleSafe,
+            ],
+            invBaseRot,
+          )
+        : [0, 0, 0];
       const ancMismatch =
-        Math.abs(relScale - 1) > 1e-3 ||
-        quatAngleDiff(relRot, [0, 0, 0, 1]) > 1e-3 ||
-        Math.hypot(...relTrans) > 1e-4;
-      if (ancMismatch && baseAnc.uniformScale && donorAnc.uniformScale) {
-        hasRootMismatch = true;
-        hasAncestorUniformTransform = true;
+        uniformAncestors &&
+        (Math.abs(relScale - 1) > 1e-3 ||
+          quatAngleDiff(relRot, [0, 0, 0, 1]) > 1e-3 ||
+          Math.hypot(...relTrans) > 1e-4);
+      let hasRootMismatch = ancMismatch;
+      const hasAncestorUniformTransform = uniformAncestors;
+
+      // Fallback ONLY when ancestor scales match (relScale ~ 1) and donor baked a uniform scale
+      // directly into bind-pose rest bone translations (never derived from animation keyframe offsets!).
+      if (Math.abs(relScale - 1) <= 1e-3) {
+        const bindChildScaleRatios: number[] = [];
+        for (const [dNode, bNode] of members) {
+          if (bNode === rootBase) continue;
+          const bt = bNode.getTranslation();
+          const dt = dNode.getTranslation();
+          const lenBase = Math.hypot(bt[0], bt[1], bt[2]);
+          const lenDonor = Math.hypot(dt[0], dt[1], dt[2]);
+          if (lenBase > 1e-5 && lenDonor > 1e-5) {
+            bindChildScaleRatios.push(lenBase / lenDonor);
+          }
+        }
+        if (bindChildScaleRatios.length >= 2) {
+          bindChildScaleRatios.sort((a, b) => a - b);
+          const minRatio = bindChildScaleRatios[0]!;
+          const maxRatio = bindChildScaleRatios[bindChildScaleRatios.length - 1]!;
+          const medianRatio = bindChildScaleRatios[Math.floor(bindChildScaleRatios.length / 2)]!;
+          if (
+            minRatio > 1e-6 &&
+            maxRatio / minRatio <= 1.04 &&
+            Math.abs(medianRatio - 1) > 0.02
+          ) {
+            // Confirm against IBMs when present so a genuine mismatch is never masked.
+            let ibmContradicts = false;
+            const candidateRelMat = quatToMat4(relRot, relTrans, medianRatio);
+            const candidateInvScaleMat = quatToMat4([0, 0, 0, 1], [0, 0, 0], 1 / medianRatio);
+            for (const [dNode, bNode] of members) {
+              const dIbm = donorSkinIbmByNode.get(dNode);
+              const bIbm = baseSkinIbmByNode.get(bNode);
+              if (!dIbm || !bIbm) continue;
+              const expectedIbm = mat4Multiply(candidateInvScaleMat, mat4Multiply(bIbm, candidateRelMat));
+              if (!ibmMatricesCompatible(dIbm, bIbm) && !ibmMatricesCompatible(dIbm, expectedIbm)) {
+                ibmContradicts = true;
+                break;
+              }
+            }
+            if (!ibmContradicts) {
+              relScale = medianRatio;
+              hasRootMismatch = true;
+            }
+          }
+        }
       }
+
+      transformByRootBase.set(rootBase, {
+        rootBase,
+        rootDonor,
+        hasRootMismatch,
+        hasAncestorUniformTransform,
+        relRot,
+        relScale,
+        relTrans,
+        hasRootTranslationChannel: rootsWithTranslationChannel.has(rootBase),
+      });
     }
 
-    // Also measure child-bone translation ratio in case donor baked Armature scale without a parent node.
-    const childScaleRatios: number[] = [];
-    let hasRootTranslationChannel = false;
-    for (const ch of sourceChannels) {
-      if (ch.getTargetPath() !== "translation") continue;
-      const dNode = ch.getTargetNode();
-      const bNode = dNode ? map.get(dNode) : undefined;
-      if (!dNode || !bNode) continue;
-      if (bNode === matchedRootBase || baseSkeletonRoots.has(bNode)) {
-        hasRootTranslationChannel = true;
-        continue;
-      }
-      const arr = ch.getSampler()?.getOutput()?.getArray();
-      if (!(arr instanceof Float32Array) || arr.length < 3) continue;
-      const bt = bNode.getTranslation();
-      const lenBase = Math.hypot(bt[0], bt[1], bt[2]);
-      const lenAnim = Math.hypot(arr[0]!, arr[1]!, arr[2]!);
-      if (lenBase > 1e-5 && lenAnim > 1e-5) {
-        childScaleRatios.push(lenBase / lenAnim);
-      }
+    const rootTransformByBaseNode = new Map<GltfNode, SkeletonRootTransform>();
+    for (const [bNode, pair] of rootPairByBaseNode.entries()) {
+      rootTransformByBaseNode.set(bNode, transformByRootBase.get(pair.rootBase)!);
     }
-    if (childScaleRatios.length >= 2) {
-      childScaleRatios.sort((a, b) => a - b);
-      const medianRatio = childScaleRatios[Math.floor(childScaleRatios.length / 2)]!;
-      if (Math.abs(relScale - 1) <= 1e-3 && Math.abs(medianRatio - 1) > 0.02) {
-        relScale = medianRatio;
-        hasRootMismatch = true;
-      }
-    }
-
-    const rootCtx: RootSimilarityContext = {
-      hasRootMismatch,
-      relRot,
-      relScale,
-      relTrans,
-      matchedRootBase,
-      baseSkeletonRoots,
-      baseParentMap,
-    };
 
     // Verify direct-parent hierarchy, ancestor consistency, and bind-pose local TRS / IBM spatial compatibility.
     for (const [donorNode, baseNode] of map.entries()) {
       const donorParent = donorParentMap.get(donorNode) ?? null;
       const baseParent = baseParentMap.get(baseNode) ?? null;
-      const isRootTarget = baseNode === matchedRootBase || baseSkeletonRoots.has(baseNode);
+      const nodeTransform = rootTransformByBaseNode.get(baseNode)!;
+      const isRootTarget = baseNode === nodeTransform.rootBase;
       if (donorParent && map.has(donorParent)) {
         const mappedParent = map.get(donorParent)!;
         if (mappedParent !== baseParent) {
@@ -631,7 +771,21 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
             `Donor clip "${clipLabel}" hierarchy mismatch: "${donorNode.getName()}" direct parent is "${donorParent.getName()}" in donor, but "${baseParent.getName()}" in base`,
           );
         }
-        if (parentIsBone || !(isRootTarget && hasAncestorUniformTransform)) {
+        const parentIsCompensatedRoot =
+          nodeTransform.hasRootMismatch &&
+          baseParent === nodeTransform.rootBase &&
+          donorParent === nodeTransform.rootDonor;
+        if (parentIsCompensatedRoot) {
+          assertBindPoseSpatialCompatibility(
+            donorParent,
+            baseParent,
+            donorSkinIbmByNode.get(donorParent),
+            baseSkinIbmByNode.get(baseParent),
+            clipLabel,
+            nodeTransform,
+            true,
+          );
+        } else if (parentIsBone || !(isRootTarget && nodeTransform.hasAncestorUniformTransform)) {
           assertNodeLocalRotationScaleCompatible(donorParent, baseParent, "parent", clipLabel);
         }
       } else if ((donorParent === null) !== (baseParent === null)) {
@@ -649,7 +803,7 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
         const pq = nonNullParent.getRotation();
         const ps = nonNullParent.getScale();
         if (
-          !(isRootTarget && hasAncestorUniformTransform) &&
+          !(isRootTarget && nodeTransform.hasAncestorUniformTransform) &&
           (quatAngleDiff(pq, [0, 0, 0, 1]) > 0.05 ||
             ps.some((v) => Math.abs(v - 1) > 1e-3))
         ) {
@@ -665,9 +819,8 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
         donorSkinIbmByNode.get(donorNode),
         baseSkinIbmByNode.get(baseNode),
         clipLabel,
-        rootCtx,
+        nodeTransform,
         isRootTarget,
-        hasRootTranslationChannel,
       );
 
       const baseChain = getAncestorNormChain(baseNode, baseParentMap);
@@ -699,7 +852,12 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
       }
     }
 
-    return { nodeMap: map, rootCtx };
+    return {
+      nodeMap: map,
+      rootTransformByBaseNode,
+      baseSkeletonRoots,
+      baseParentMap,
+    };
   };
 }
 
@@ -767,7 +925,12 @@ export async function mergeGlbAnimations(
       donorTargets.add(donorTarget);
     }
 
-    const { nodeMap, rootCtx } = resolveNodeMap(donorDoc, donorTargets, channels, desiredName);
+    const { nodeMap, rootTransformByBaseNode, baseSkeletonRoots, baseParentMap } = resolveNodeMap(
+      donorDoc,
+      donorTargets,
+      channels,
+      desiredName,
+    );
     const clonedAccessors = new Map<Accessor, Accessor>();
     const cloneAccessor = (src: Accessor, label: string, checkTimestamps = false): Accessor => {
       const cached = clonedAccessors.get(src);
@@ -854,14 +1017,17 @@ export async function mergeGlbAnimations(
         }
 
         const inputCopy = cloneAccessor(srcInput, `${desiredName}_times`, true);
-        const isRootTarget = baseTarget === rootCtx.matchedRootBase || rootCtx.baseSkeletonRoots.has(baseTarget);
+        const nodeTransform = rootTransformByBaseNode.get(baseTarget);
+        const isRootTarget =
+          baseTarget === nodeTransform?.rootBase || baseSkeletonRoots.has(baseTarget);
+        const hasNodeRootMismatch = nodeTransform?.hasRootMismatch === true;
         const shouldLockHorizontalRoot =
           options.lockHorizontalRootMotion === true &&
           targetPath === "translation" &&
           (isRootTarget || isHipsBoneName(baseTarget.getName()));
         const needsOutputTransform =
           shouldLockHorizontalRoot ||
-          (rootCtx.hasRootMismatch &&
+          (hasNodeRootMismatch &&
             (targetPath === "translation" || (isRootTarget && targetPath === "rotation")));
         let outputCopy: Accessor;
         if (needsOutputTransform) {
@@ -875,17 +1041,17 @@ export async function mergeGlbAnimations(
           const transformed = new Float32Array(srcArr.length);
           const isCubic = interpolation === "CUBICSPLINE";
           if (targetPath === "translation") {
-            if (rootCtx.hasRootMismatch) {
+            if (hasNodeRootMismatch && nodeTransform) {
               for (let i = 0, idx = 0; i < srcArr.length; i += 3, idx++) {
-                const sx = Number(srcArr[i]!) * rootCtx.relScale;
-                const sy = Number(srcArr[i + 1]!) * rootCtx.relScale;
-                const sz = Number(srcArr[i + 2]!) * rootCtx.relScale;
+                const sx = Number(srcArr[i]!) * nodeTransform.relScale;
+                const sy = Number(srcArr[i + 1]!) * nodeTransform.relScale;
+                const sz = Number(srcArr[i + 2]!) * nodeTransform.relScale;
                 if (isRootTarget) {
-                  const rv = rotateVecByQuat([sx, sy, sz], rootCtx.relRot);
+                  const rv = rotateVecByQuat([sx, sy, sz], nodeTransform.relRot);
                   const applyTrans = !isCubic || idx % 3 === 1;
-                  transformed[i] = rv[0] + (applyTrans ? rootCtx.relTrans[0] : 0);
-                  transformed[i + 1] = rv[1] + (applyTrans ? rootCtx.relTrans[1] : 0);
-                  transformed[i + 2] = rv[2] + (applyTrans ? rootCtx.relTrans[2] : 0);
+                  transformed[i] = rv[0] + (applyTrans ? nodeTransform.relTrans[0] : 0);
+                  transformed[i + 1] = rv[1] + (applyTrans ? nodeTransform.relTrans[1] : 0);
+                  transformed[i + 2] = rv[2] + (applyTrans ? nodeTransform.relTrans[2] : 0);
                 } else {
                   transformed[i] = sx;
                   transformed[i + 1] = sy;
@@ -902,7 +1068,7 @@ export async function mergeGlbAnimations(
               const baseRestT = baseTarget.getTranslation();
               const baseAnc = getAncestorSimilarityTransform(
                 baseTarget,
-                rootCtx.baseParentMap as Map<GltfNode, GltfNode | null>,
+                baseParentMap as Map<GltfNode, GltfNode | null>,
               );
               const isWorldYUp = quatAngleDiff(baseAnc.rotation, [0, 0, 0, 1]) <= 1e-4;
               if (isWorldYUp) {
@@ -936,14 +1102,21 @@ export async function mergeGlbAnimations(
                 }
               }
             }
-          } else if (targetPath === "rotation" && isRootTarget) {
-            for (let i = 0; i < srcArr.length; i += 4) {
-              const rq = quatMultiply(rootCtx.relRot, [
+          } else if (targetPath === "rotation" && isRootTarget && nodeTransform) {
+            const relRotUnit = quatNormalize(nodeTransform.relRot);
+            for (let i = 0, idx = 0; i < srcArr.length; i += 4, idx++) {
+              const rawQuat: Quat = [
                 Number(srcArr[i]!),
                 Number(srcArr[i + 1]!),
                 Number(srcArr[i + 2]!),
                 Number(srcArr[i + 3]!),
-              ]);
+              ];
+              // In CUBICSPLINE rotation tracks, only the keyframe value (triplet middle entry) is a unit quaternion;
+              // in/out tangents (derivatives dq/dt) transform linearly via left-multiplication without normalization!
+              const isValue = !isCubic || idx % 3 === 1;
+              const rq = isValue
+                ? quatMultiply(relRotUnit, rawQuat)
+                : quatMultiplyRaw(relRotUnit, rawQuat);
               transformed[i] = rq[0];
               transformed[i + 1] = rq[1];
               transformed[i + 2] = rq[2];
