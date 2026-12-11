@@ -7,7 +7,7 @@ export const MAX_VOXA_PROMPT_CHARS = 600;
 export const MAX_WORKBENCH_MODEL3D_PROMPT_CHARS = 1024;
 
 /** Versioned humanoid pose prompt encoding for zero-Blender local auto-rigging. */
-export const VOXA_HUMANOID_POSE_PROMPT_VERSION = "humanoid-pose-v1";
+export const VOXA_HUMANOID_POSE_PROMPT_VERSION = "humanoid-pose-v2";
 export const HUMANOID_POSE_PRESETS = ["a-pose", "t-pose"] as const;
 export const HumanoidPosePresetSchema = z.enum(HUMANOID_POSE_PRESETS);
 export type HumanoidPosePreset = z.infer<typeof HumanoidPosePresetSchema>;
@@ -15,14 +15,18 @@ export type HumanoidPosePreset = z.infer<typeof HumanoidPosePresetSchema>;
 export const CANONICAL_HUMANOID_APOSE_CLAUSE =
   "One full-body humanoid, upright and front-facing, symmetric A-pose. Both arms are straight and 30–45° below horizontal. Hands relaxed and empty, palms facing the thighs. Legs straight but unlocked, feet shoulder-width apart, flat and parallel. Leave clear gaps between hands, arms and torso, and between both legs. Show head, hands and feet completely. Keep weapons, shields and large accessories separate from the body.";
 
-export const CANONICAL_HUMANOID_TPOSE_CLAUSE =
+export const CANONICAL_HUMANOID_TPOSE_CLAUSE_V1 =
   "One full-body humanoid, upright and front-facing, symmetric T-pose. Both arms are straight and horizontal at shoulder height. Hands relaxed and empty, palms facing down. Legs straight, feet shoulder-width apart, flat and parallel. Leave clear gaps between arms and torso, and between both legs. Show head, hands and feet completely. Keep weapons, shields and large accessories separate from the body.";
+
+export const CANONICAL_HUMANOID_TPOSE_CLAUSE =
+  "Single full-body humanoid, upright and front-facing, symmetric T-pose. Both arms are straight and horizontal at shoulder height. Hands open, relaxed and empty, palms facing down. Legs straight and slightly apart naturally, feet shoulder-width apart, flat and parallel. Leave clear gaps between arms and torso, and between both legs. Show head, hands and feet completely. Keep weapons, shields and large accessories separate from the body.";
 
 export interface ComposeModel3dPromptInput {
   readonly prompt: string;
   readonly mode?: "text-to-3d" | "image-to-3d";
   readonly assetProfile?: GlbRuntimeProfile;
   readonly posePreset?: HumanoidPosePreset;
+  readonly poseEncodingVersion?: string;
   readonly optionalStylePadding?: string;
   readonly maxChars?: number;
 }
@@ -67,7 +71,7 @@ function trimAtBoundary(text: string, maxUnits: number): string {
 
 /**
  * Shared versioned 3D text prompt composition for Voxa and provider adapters.
- * - Injects the canonical A-pose (or explicit T-pose) clause ONLY for `text-to-3d` humanoid requests.
+ * - Injects the canonical T-pose (default) or explicit A-pose clause ONLY for `text-to-3d` humanoid requests.
  * - Never injects into `image-to-3d` mode or `static`/`articulated-vehicle` prop/vehicle prompts.
  * - Strictly enforces `maxChars` in UTF-16 code units (default 600 for Voxa): reserves the pose clause
  *   first, preserves core appearance/gear, drops optional style padding first, and surfaces conflicts.
@@ -89,13 +93,21 @@ export function composeModel3dPromptForProfile(input: ComposeModel3dPromptInput)
     };
   }
 
+  const encodingVersion = input.poseEncodingVersion ?? VOXA_HUMANOID_POSE_PROMPT_VERSION;
+  const isV1 = encodingVersion === "humanoid-pose-v1";
+  const tposeClause = isV1 ? CANONICAL_HUMANOID_TPOSE_CLAUSE_V1 : CANONICAL_HUMANOID_TPOSE_CLAUSE;
   const posePreset: HumanoidPosePreset = input.posePreset ??
-    (rawBase.includes(CANONICAL_HUMANOID_TPOSE_CLAUSE) ? "t-pose" : "a-pose");
-  const clause = posePreset === "t-pose" ? CANONICAL_HUMANOID_TPOSE_CLAUSE : CANONICAL_HUMANOID_APOSE_CLAUSE;
+    (isV1
+      ? (rawBase.includes(CANONICAL_HUMANOID_TPOSE_CLAUSE_V1) ? "t-pose" : "a-pose")
+      : (rawBase.includes(CANONICAL_HUMANOID_APOSE_CLAUSE) && !rawBase.includes(CANONICAL_HUMANOID_TPOSE_CLAUSE)
+          ? "a-pose"
+          : "t-pose"));
+  const clause = posePreset === "t-pose" ? tposeClause : CANONICAL_HUMANOID_APOSE_CLAUSE;
   if (!Number.isSafeInteger(maxChars) || maxChars < clause.length) throw new RangeError("Voxa prompt budget cannot contain the full humanoid pose clause");
   const base = rawBase
     .replaceAll(CANONICAL_HUMANOID_APOSE_CLAUSE, " ")
     .replaceAll(CANONICAL_HUMANOID_TPOSE_CLAUSE, " ")
+    .replaceAll(CANONICAL_HUMANOID_TPOSE_CLAUSE_V1, " ")
     .trim();
   const conflicts: string[] = [];
   for (const { code, re } of POSE_CONFLICT_PATTERNS) {
@@ -126,7 +138,7 @@ export function composeModel3dPromptForProfile(input: ComposeModel3dPromptInput)
     prompt: finalPrompt,
     poseClauseApplied: true,
     posePreset,
-    poseEncodingVersion: VOXA_HUMANOID_POSE_PROMPT_VERSION,
+    poseEncodingVersion: encodingVersion,
     droppedStylePadding,
     truncatedBasePrompt,
     conflicts,
@@ -494,10 +506,23 @@ export const MusicGenerationResultSchema = z
   .strict();
 export type MusicGenerationResult = z.infer<typeof MusicGenerationResultSchema>;
 
+export const VOXA_MAX_ANIMATION_CLIPS = 5;
+export const VOXA_ALLOWED_ANIMATION_PRESETS = ["idle", "walk", "run", "wave", "combat_idle"] as const;
+export type VoxaAnimationPreset = (typeof VOXA_ALLOWED_ANIMATION_PRESETS)[number];
+export const VOXA_DEFAULT_ANIMATION_PRESETS: readonly VoxaAnimationPreset[] = ["idle", "walk", "run"];
+
+export const Model3dAnimationPromptItemSchema = z
+  .object({
+    clipName: z.string().trim().min(1).max(64),
+    prompt: z.string().trim().min(1).max(1024),
+  })
+  .strict();
+export type Model3dAnimationPromptItem = z.infer<typeof Model3dAnimationPromptItemSchema>;
+
 export const Model3dAnimationActionsSchema = z
   .record(
     z.string().trim().min(1).max(64),
-    z.union([z.number().int().min(0).max(100_000), z.string().trim().min(1).max(128)]),
+    z.union([z.number().int().min(0).max(100_000), z.string().trim().min(1).max(1024)]),
   )
   .refine((rec) => Object.keys(rec).length >= 1 && Object.keys(rec).length <= 10, {
     message: "animationActions must define between 1 and 10 semantic slots",
@@ -524,6 +549,7 @@ export const Model3dGenerationRequestSchema = z
     animationPreset: z.string().trim().min(1).max(128).optional(),
     animationPresets: z.array(z.string().trim().min(1).max(128)).min(1).max(10).optional(),
     animationActions: Model3dAnimationActionsSchema.optional(),
+    animationPrompts: z.array(Model3dAnimationPromptItemSchema).min(1).max(VOXA_MAX_ANIMATION_CLIPS).optional(),
     animationInPlace: z.boolean().optional(),
   })
   .strict();
@@ -589,6 +615,8 @@ export type Model3dGenerationOutcome =
       checkTaskId?: string;
       rigTaskId?: string;
       animationTaskId?: string;
+      remeshTaskId?: string;
+      voxaModelId?: string;
       rigInputGlbHash?: string;
       rigActionSetFingerprint?: string;
       rigSettledResultHash?: string;
@@ -714,6 +742,19 @@ export const MediaJobCollectionOptionsSchema = z
   .strict();
 export type MediaJobCollectionOptions = z.infer<typeof MediaJobCollectionOptionsSchema>;
 
+export const VoxaAnimationSubtaskCheckpointSchema = z
+  .object({
+    slot: z.string().trim().min(1).max(64),
+    clipName: z.string().trim().min(1).max(64),
+    kind: z.enum(["preset", "prompt"]),
+    value: z.string().trim().min(1).max(1024),
+    idempotencyKey: z.string().trim().min(1).max(160),
+    taskId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+    status: z.enum(["pending", "submitted", "completed", "failed"]),
+  })
+  .strict();
+export type VoxaAnimationSubtaskCheckpoint = z.infer<typeof VoxaAnimationSubtaskCheckpointSchema>;
+
 export const MediaJobCheckpointSchema = z
   .object({
     voxaExportStarted: z.literal(true).optional(),
@@ -722,6 +763,15 @@ export const MediaJobCheckpointSchema = z
     voxaExportTextureSize: z.number().int().min(64).max(4096).optional(),
     voxaExportStartedAt: z.string().datetime().optional(),
     voxaExportFallbackReason: z.string().min(1).max(500).optional(),
+    voxaModelId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+    voxaRigSourceModelId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+    voxaRemeshTaskId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+    voxaRemeshIdempotencyKey: z.string().trim().min(1).max(160).optional(),
+    voxaRemeshTargetFaces: z.number().int().min(100).max(2_100_000).optional(),
+    voxaRigIdempotencyKey: z.string().trim().min(1).max(160).optional(),
+    voxaRiggedModelId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+    voxaRigVersionId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+    voxaAnimationSubtasks: z.array(VoxaAnimationSubtaskCheckpointSchema).max(10).optional(),
     falQueueEndpointFingerprint: z.string().refine(isValidSha256Hex).optional(),
     rigCheckTaskId: z.string().trim().min(1).max(160).optional(),
     rigTaskId: z.string().trim().min(1).max(160).optional(),
@@ -734,6 +784,9 @@ export const MediaJobCheckpointSchema = z
         "check_submitting",
         "check_submitted",
         "check_completed",
+        "remesh_submitting",
+        "remesh_submitted",
+        "remesh_completed",
         "rig_submitting",
         "rig_submitted",
         "rig_completed",
@@ -791,6 +844,7 @@ export const Model3dResumeSettingsSchema = z.object({
   animationPreset: z.string().trim().min(1).max(128).optional(),
   animationPresets: z.array(z.string().trim().min(1).max(128)).min(1).max(10).optional(),
   animationActions: Model3dAnimationActionsSchema.optional(),
+  animationPrompts: z.array(Model3dAnimationPromptItemSchema).min(1).max(VOXA_MAX_ANIMATION_CLIPS).optional(),
   animationInPlace: z.boolean().optional(),
 }).strict();
 export type Model3dResumeSettings = z.infer<typeof Model3dResumeSettingsSchema>;

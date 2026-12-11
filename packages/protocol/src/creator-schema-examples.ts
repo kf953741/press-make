@@ -204,7 +204,8 @@ const HINT_FIELDS = new Set([
   "timeoutMs", "schemaVersion", "slots", "slotId", "kind", "label", "adoptedHash", "adoptedPath",
   "provenance", "source", "license", "prompt", "text", "outputPath", "operationId", "waitSeconds",
   "providerId", "modelId", "mode", "referencePath", "targetPolycount", "assetProfile", "posePreset",
-  "maxGameTriangles", "assetUsage", "texture", "pbr", "rig", "stylePreset", "preset", "durationSec",
+  "maxGameTriangles", "assetUsage", "texture", "pbr", "rig", "animationPreset", "animationPresets",
+  "animationActions", "animationPrompts", "animationInPlace", "stylePreset", "preset", "durationSec",
   "query", "limit", "inputPath", "role", "budgetTier",
 ]);
 

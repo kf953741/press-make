@@ -19,7 +19,11 @@ import type {
   ByokPresetId,
   CodingRunRequest,
   CustomProviderConfig,
+  GlbRuntimeProfile,
+  HumanoidPosePreset,
   MediaJobCollectionOptions,
+  Model3dAnimationActions,
+  Model3dAnimationPromptItem,
   MusicGenerationRequest,
   ProjectMeta,
   SessionSnapshot,
@@ -129,9 +133,16 @@ export interface MainModel3dGenRequest extends MainMediaOperation {
     mediaType: "image/png" | "image/jpeg" | "image/webp";
   };
   targetPolycount?: number | undefined;
+  assetProfile?: GlbRuntimeProfile | undefined;
+  posePreset?: HumanoidPosePreset | undefined;
   texture?: boolean | undefined;
   pbr?: boolean | undefined;
   rig?: boolean;
+  animationPreset?: string | undefined;
+  animationPresets?: string[] | undefined;
+  animationActions?: Model3dAnimationActions | undefined;
+  animationPrompts?: Model3dAnimationPromptItem[] | undefined;
+  animationInPlace?: boolean | undefined;
 }
 
 export type MainAudioGenerationOutcome = AudioAssetGenerationOutcome & {

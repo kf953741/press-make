@@ -12,7 +12,12 @@ import {
   runLocalHumanoidAutoRig,
 } from "../../core/dist/humanoid-rig/index.js";
 import { buildStaticHumanoidGlb } from "../../core/dist/humanoid-rig/test-fixtures.js";
-import { optimizeGlbZeroBlender } from "../../core/dist/glb-wasm-optimizer.js";
+import { mergeGlbAnimations } from "../../core/dist/glb-animation-merge.js";
+import {
+  createConfiguredNodeIO,
+  optimizeGlbZeroBlender,
+  readOptimizationDocument,
+} from "../../core/dist/glb-wasm-optimizer.js";
 import { createConfiguredGltfLoader } from "./actor-loader.js";
 import { cloneCharacterVisual, createCharacterAnimationController } from "./character-controller.js";
 import { resolveActorSockets } from "./socket-resolver.js";
@@ -108,5 +113,83 @@ describe("Item 66 · Three-runtime local auto-rigged character controller & sock
 
     p1.dispose();
     p2.dispose();
+  });
+
+  it("loads a T-pose merged cloud-rig multi-clip GLB (with Draco) and plays idle/move/run/light clips in CharacterAnimationController", async () => {
+    const rawTPose = await buildStaticHumanoidGlb({ variant: "t-pose", targetTriangles: 1_800 });
+    const full = await runLocalHumanoidAutoRig(rawTPose, { posePreset: "t-pose" });
+    expect(full.status).toBe("verified");
+
+    const { io } = await createConfiguredNodeIO(false);
+    const splitSingleClip = async (keep?: string): Promise<Uint8Array> => {
+      const doc = await readOptimizationDocument(io, new Uint8Array(full.bytes!));
+      for (const anim of [...doc.getRoot().listAnimations()]) {
+        if (!keep || anim.getName() !== keep) anim.dispose();
+      }
+      return io.writeBinary(doc);
+    };
+
+    const baseRigged = await splitSingleClip(undefined);
+    const merged = await mergeGlbAnimations({
+      baseRiggedBytes: baseRigged,
+      donors: [
+        { clipName: "idle", bytes: await splitSingleClip("idle") },
+        { clipName: "walk", bytes: await splitSingleClip("walk") },
+        { clipName: "run", bytes: await splitSingleClip("run") },
+        { clipName: "light_attack", bytes: await splitSingleClip("light_attack") },
+      ],
+      cloudRigMetadata: {
+        provider: "voxa3d",
+        rigTaskId: "vx_rig_test",
+        clipMap: { idle: "idle", move: "walk", run: "run", light: "light_attack" },
+      },
+    });
+    const dracoOut = await optimizeGlbZeroBlender(merged.bytes, {
+      targetPolycount: 100_000,
+      draco: true,
+      skipSimplify: true,
+      textureEncoding: "preserve",
+      preserveDeformationGeometry: true,
+    });
+    expect(dracoOut.dracoEncoded).toBe(true);
+    expect(dracoOut.rigEquivalence?.equivalent).toBe(true);
+
+    const loaded = await createConfiguredGltfLoader().parseAsync(Uint8Array.from(dracoOut.bytes).buffer, "");
+    expect(loaded.animations.map((a) => a.name)).toEqual(["idle", "walk", "run", "light_attack"]);
+
+    const ctrl = createCharacterAnimationController({
+      visualRoot: loaded.scene,
+      actorId: "voxa-hero",
+      clips: loaded.animations,
+      strictClipBinding: true,
+    });
+    const diagIdle = ctrl.stepFixed({ tick: 1, dt: 1 / 60 });
+    expect(diagIdle.hasRiggedBones).toBe(true);
+    expect(diagIdle.activeSource).toBe("clip");
+    expect(diagIdle.slotSources.idle).toBe("clip");
+    expect(diagIdle.slotSources.move).toBe("clip");
+    expect(diagIdle.slotSources.run).toBe("clip");
+    expect(diagIdle.slotSources.light).toBe("clip");
+    expect(diagIdle.activeClipName).toBe("idle");
+
+    ctrl.setLocomotion({ speed: 2.0 });
+    const diagWalk = ctrl.stepFixed({ tick: 2, dt: 1 / 60 });
+    expect(diagWalk.activeState).toBe("move");
+    expect(diagWalk.activeSource).toBe("clip");
+    expect(diagWalk.activeClipName).toBe("walk");
+
+    ctrl.setLocomotion({ speed: 6.5 });
+    const diagRun = ctrl.stepFixed({ tick: 3, dt: 1 / 60 });
+    expect(diagRun.activeState).toBe("run");
+    expect(diagRun.activeSource).toBe("clip");
+    expect(diagRun.activeClipName).toBe("run");
+
+    expect(ctrl.playAction({ kind: "light" })).toBe(true);
+    const diagLight = ctrl.stepFixed({ tick: 4, dt: 1 / 60 });
+    expect(diagLight.activeState).toBe("light");
+    expect(diagLight.activeSource).toBe("clip");
+    expect(diagLight.activeClipName).toBe("light_attack");
+
+    ctrl.dispose();
   });
 });

@@ -198,7 +198,18 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       const rpc = JSON.parse(String(opts?.body)) as { id: number };
       return mcpJsonResponse(rpc.id + 1, mcpToolResult({ id: "unrelated", status: "PENDING" }));
     };
-    await expect(pollVoxaMcpModel3dJob({ ...config, fetchImpl: wrongId }, "remote-task")).rejects.toThrow(/mismatched JSON-RPC response ID/);
+    await expect(pollVoxaMcpModel3dJob({ ...config, fetchImpl: wrongId }, "remote-task")).rejects.toMatchObject({
+      message: expect.stringMatching(/mismatched JSON-RPC response ID/),
+      confirmedNotExecuted: false,
+      retryable: true,
+    });
+    const emptyJsonObj: typeof fetch = async () =>
+      new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    await expect(pollVoxaMcpModel3dJob({ ...config, fetchImpl: emptyJsonObj }, "remote-task")).rejects.toMatchObject({
+      category: "protocol",
+      confirmedNotExecuted: false,
+      retryable: true,
+    });
   });
 
   it("submits text_to_3d with idempotency_key, handles transient missing GLB URL, and runs free create_export + get_export", async () => {
@@ -219,6 +230,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         return mcpJsonResponse(body.id, mcpToolResult({ id: "TI2cbb508474e91fb0bdbc55abdeae9733", status: "PENDING" }));
       }
       if (body.params.name === "get_task") {
+        expect(body.params.arguments).not.toHaveProperty("include_beta");
         getTaskCount += 1;
         if (getTaskCount === 1) {
           return mcpJsonResponse(body.id, mcpToolResult({ id: "TI2cbb508474e91fb0bdbc55abdeae9733", status: "IN_PROGRESS", progress: 42 }));
