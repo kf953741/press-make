@@ -34,6 +34,7 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
     "tpl-puzzle-room-3d.webp",
     "tpl-sand-kite-rescue.webp",
     "tpl-skyward-drift.webp",
+    "tpl-unbound-nightline.webp",
   ]) {
     expect(mediaFiles).toContain(cover);
   }

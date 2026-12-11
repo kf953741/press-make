@@ -25,6 +25,7 @@ const PHYSICAL_THREE_TEMPLATES = [
   "sand-kite-rescue",
   "skyward-drift",
   "toy-warehouse-night-race",
+  "unbound-nightline",
   "voxel-arena",
 ] as const;
 
@@ -134,7 +135,7 @@ describe("Three.js candidate semantic typecheck gate", () => {
     expect((await engine.validate(projectDir, LIMITS)).ok).toBe(true);
   });
 
-  it("validates all 9 physical Three.js templates with 0 diagnostics in dev and staged (spaces + Chinese path) layouts", async () => {
+  it("validates all 10 physical Three.js templates with 0 diagnostics in dev and staged (spaces + Chinese path) layouts", async () => {
     const diskTemplates = (await readdir(path.join(threePkgDir, "templates"), { withFileTypes: true }))
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)

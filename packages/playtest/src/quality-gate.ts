@@ -460,8 +460,10 @@ type QualityContract = Omit<QualityGateInput, "artifactDigestHex" | "suiteVersio
 
 function resolveQualityRequirements(contract: QualityContract, observations: readonly RuntimeQualitySignal[]) {
   const runtimeArchetype = findThreeRuntimeArchetype(contract.archetypeId);
+  const isCustomArchetype = contract.archetypeId === "custom-3d-runtime" || contract.archetypeId === "custom-2d-runtime";
   const template = runtimeArchetype ? undefined : CANONICAL_TEMPLATE_CATALOG.find(t => contract.skeletonId
-    ? t.skeletonId === contract.skeletonId : t.archetypeId === contract.archetypeId);
+    ? t.skeletonId === contract.skeletonId
+    : (!isCustomArchetype && t.archetypeId === contract.archetypeId));
   const isCustom3D = Boolean(runtimeArchetype) || (!template && contract.archetypeId === "custom-3d-runtime");
   const isCustom2D = !template && !runtimeArchetype && contract.archetypeId === "custom-2d-runtime";
   const trustedProfile = Boolean(template) || isCustom3D || isCustom2D;

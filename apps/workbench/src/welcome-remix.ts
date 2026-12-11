@@ -81,9 +81,10 @@ export function getHarborPilotInitialPrompt(locale: WorkbenchLocale = "zh-CN"): 
 
 const FEATURED_SKELETON_ORDER: readonly string[] = [
   LOCAL_HARBOR_POST_SKELETON_ID,
+  "unbound-nightline",
   "toy-warehouse-night-race",
-  "reedlight-post",
   "alpine-drift",
+  "reedlight-post",
   "neon-survivor",
   "sunlit-cove",
   "voxel-arena",

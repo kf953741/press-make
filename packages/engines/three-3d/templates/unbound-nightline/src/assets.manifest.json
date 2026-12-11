@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "hero-car",
+      "kind": "model3d",
+      "label": "原版街头超跑",
+      "adoptedPath": "assets/models/supercar_hero.glb",
+      "adoptedHash": "63e8eb2443cee025fcda4437752743bdfa58b54555c5ee0d553c27c24577fb09",
+      "provenance": {
+        "source": "procedural",
+        "license": "MIT (base model mrdoob/three.js examples/models/gltf/ferrari.glb) + Apache-2.0 (PressMake GT aero kit & PBR materials via Blender, Draco quantized 16/12/16)",
+        "provider": "three.js + Blender",
+        "referenceHash": "63e8eb2443cee025fcda4437752743bdfa58b54555c5ee0d553c27c24577fb09"
+      }
+    },
+    {
+      "slotId": "neon-city",
+      "kind": "model3d",
+      "label": "原版霓虹街区",
+      "adoptedPath": "assets/models/city_kitbash.glb",
+      "adoptedHash": "47fcbe82617ba308e4e8fbe897e7d56537ae644e28a9425b4a0114cff5b6ac3f",
+      "provenance": {
+        "source": "procedural",
+        "license": "Apache-2.0 (first-party PressMake procedural Blender kitbash, Draco quantized 16/12/16)",
+        "provider": "Blender",
+        "referenceHash": "47fcbe82617ba308e4e8fbe897e7d56537ae644e28a9425b4a0114cff5b6ac3f"
+      }
+    },
+    {
+      "slotId": "night-skylight",
+      "kind": "background",
+      "label": "原版夜景环境光",
+      "adoptedPath": "assets/hdri/shanghai_bund_2k.hdr",
+      "adoptedHash": "ed4be21489e86a915bc872072e7e6d83c163a2d2fbb1c260979f7b9224a3322b",
+      "provenance": {
+        "source": "library-cc0",
+        "license": "CC0-1.0 (Poly Haven: shanghai_bund 2K HDR, https://polyhaven.com/a/shanghai_bund)",
+        "provider": "Poly Haven",
+        "referenceHash": "ed4be21489e86a915bc872072e7e6d83c163a2d2fbb1c260979f7b9224a3322b"
+      }
+    },
+    {
+      "slotId": "wet-road-albedo",
+      "kind": "background",
+      "label": "湿地沥青底色",
+      "adoptedPath": "assets/pbr/asphalt_diff.jpg",
+      "adoptedHash": "1aa5ce99f58a625c71d48cfc3e68b65ca85ccb00f39e045c0a928608a0ea25ed",
+      "expectedWidth": 1024,
+      "expectedHeight": 1024,
+      "provenance": {
+        "source": "library-cc0",
+        "license": "CC0-1.0 (Poly Haven: asphalt_02 1K Diffuse JPG, https://polyhaven.com/a/asphalt_02)",
+        "provider": "Poly Haven",
+        "referenceHash": "1aa5ce99f58a625c71d48cfc3e68b65ca85ccb00f39e045c0a928608a0ea25ed"
+      }
+    },
+    {
+      "slotId": "wet-road-normal",
+      "kind": "background",
+      "label": "湿地沥青法线",
+      "adoptedPath": "assets/pbr/asphalt_nor.jpg",
+      "adoptedHash": "42a1c381b53204e83a982db2864479a30bc127bbdeebb1006f8ee51bff099df3",
+      "expectedWidth": 1024,
+      "expectedHeight": 1024,
+      "provenance": {
+        "source": "library-cc0",
+        "license": "CC0-1.0 (Poly Haven: asphalt_02 1K Normal GL JPG, https://polyhaven.com/a/asphalt_02)",
+        "provider": "Poly Haven",
+        "referenceHash": "42a1c381b53204e83a982db2864479a30bc127bbdeebb1006f8ee51bff099df3"
+      }
+    },
+    {
+      "slotId": "wet-road-roughness",
+      "kind": "background",
+      "label": "湿地沥青粗糙度",
+      "adoptedPath": "assets/pbr/asphalt_rough.jpg",
+      "adoptedHash": "70ba3edc65525eb4dc366cf010ca7ae0bd34e0251ff0225c2dad627a873d0712",
+      "expectedWidth": 1024,
+      "expectedHeight": 1024,
+      "provenance": {
+        "source": "library-cc0",
+        "license": "CC0-1.0 (Poly Haven: asphalt_02 1K Roughness JPG, https://polyhaven.com/a/asphalt_02)",
+        "provider": "Poly Haven",
+        "referenceHash": "70ba3edc65525eb4dc366cf010ca7ae0bd34e0251ff0225c2dad627a873d0712"
+      }
+    }
+  ]
+}

@@ -3316,6 +3316,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
                   ? `${snap.project.name}（极雪御行 · 6 英雄 3D 滑雪模板）已启动！A/D 或左右方向键粉雪切弯、Shift 喷气冲刺、1–6 或 Tab 随时切换 6 位原创英雄与专属载具，拖动下方滑条可实时调参。`
                   : snap.project.skeletonId === "toy-warehouse-night-race"
                     ? `${snap.project.name}（玩具仓库夜赛）已启动。↑ 油门、↓ 刹车、左右键转向，空格或 Shift 漂移；触屏用画面下方的按键。`
+                  : snap.project.skeletonId === "unbound-nightline"
+                    ? `${snap.project.name}（霓虹雨夜）已启动。WASD / 方向键驾驶、空格漂移、Shift 使用氮气，1–4 切换镜头。`
                   : snap.project.engineId === "three-3d"
                     ? `${snap.project.name}（${tplMeta?.nameZh ?? "Three.js 3D 滑翔模板"}）已启动！使用 A/D 或左右方向键倾斜滑翔、空格滑翔加速，也可直接拖动下方滑条实时调 3D 手感。`
                     : `${snap.project.name} 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或直接拖动下方滑条实时调手感。`;
