@@ -92,13 +92,20 @@ if (backdropSlot) {
   menuEl.style.backgroundPosition = "center";
 }
 
+// An embedded game can boot before its frame is laid out. Phaser allocates
+// both full- and half-size WebGL render targets during boot and resize.
+const minRenderSize = 2;
 const game = new Phaser.Game({
   type: Phaser.AUTO,
   parent: "phaser-root",
-  width: window.innerWidth,
-  height: window.innerHeight,
+  width: Math.max(minRenderSize, window.innerWidth),
+  height: Math.max(minRenderSize, window.innerHeight),
   backgroundColor: "#102042",
-  scale: { mode: Phaser.Scale.RESIZE, autoCenter: Phaser.Scale.CENTER_BOTH },
+  scale: {
+    mode: Phaser.Scale.RESIZE,
+    autoCenter: Phaser.Scale.CENTER_BOTH,
+    min: { width: minRenderSize, height: minRenderSize },
+  },
   scene: [phaserScene],
 });
 
