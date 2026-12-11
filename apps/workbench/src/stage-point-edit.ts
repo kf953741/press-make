@@ -1613,9 +1613,10 @@ export function createStagePointEditController(
       return;
     }
     // Send the ordered stage read before encoding the independent reference crop.
+    const readFrameWithHit = deps.readBridgeFrameWithHit;
     const firstFrameRequest: Promise<BridgePointEditFrame | null> | undefined =
       selection.interactionKind === "point" && point && projection && activeSession.coordSpace === "game-content"
-      ? (deps.readBridgeFrameWithHit?.(point.x, point.y) ??
+      ? (readFrameWithHit?.(point.x, point.y) ??
         deps.readBridgeFrame().then((frame) => frame ? { frame } : null))
       : undefined;
     // A crop error may exit before the read is awaited.
@@ -1662,7 +1663,12 @@ export function createStagePointEditController(
         return binding ? { selected, binding, frame } : null;
       };
       try {
-        const frameRead = await firstFrameRequest;
+        let frameRead = await firstFrameRequest;
+        if (!frameRead && readFrameWithHit && isSelectionCurrent(activeSession)) {
+          // A missed transport reply does not identify an older preview. Ask for
+          // the hit and its exact frame together again before falling back to pixels.
+          frameRead = await readFrameWithHit(point.x, point.y);
+        }
         const firstFrame = frameRead?.frame;
         if (!isSelectionCurrent(activeSession) || (firstFrame && !matchesStablePointEditProjection(firstFrame, projection))) {
           rejectStale(activeSession.sessionSeq);
@@ -1670,7 +1676,7 @@ export function createStagePointEditController(
         }
         if (frameRead?.hit !== undefined) {
           resolvedHit = bindHit(frameRead.hit, frameRead.frame);
-        } else {
+        } else if (frameRead || !readFrameWithHit) {
           // Older exports do not return a hit with the projection.
           let frame: StageProjectionSnapshot = firstFrame ?? projection;
           let previousTick = frame.tick;

@@ -26,6 +26,7 @@ import {
   validatePointEditResolutionScope,
   type PointEditCropCanvasLike,
   type StagePointEditAttachmentResult,
+  type StagePointEditControllerDeps,
 } from "./stage-point-edit.js";
 import { CreatorSessionClient } from "./session/creator-session-client.js";
 import type { SingleStageController } from "./stage-controller.js";
@@ -362,7 +363,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
   // RED-TEAM #1: Stale generation / project switch mid-drag
   // =========================================================================
   describe("Red-Team #1: stale mountGeneration & project switch mid-drag discard", () => {
-    function buildControllerHarness() {
+    function buildControllerHarness(readBridgeFrameWithHit?: StagePointEditControllerDeps["readBridgeFrameWithHit"]) {
       const overlay = new FakeElement();
       overlay.classList.add("hidden");
       const frameCanvas = new FakeElement();
@@ -420,6 +421,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         getMountGeneration: () => mountGeneration,
         getCurrentPreview: () => currentPreview,
         readBridgeFrame,
+        ...(readBridgeFrameWithHit ? { readBridgeFrameWithHit } : {}),
         pickBridgeObject,
         captureStageFrame,
         onAttachSample,
@@ -602,6 +604,24 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       await h.resolveCapture(VALID_PNG_DATA_URL);
       expect(await openingChangedViewport).toBe(false);
       expect(h.onAttachSample).not.toHaveBeenCalled();
+      h.controller.dispose();
+    });
+
+    it("recovers an unanswered point hit using a fresh frame without sending legacy tick probes", async () => {
+      const readHit = vi.fn<NonNullable<StagePointEditControllerDeps["readBridgeFrameWithHit"]>>();
+      const h = buildControllerHarness(readHit);
+      const projected = h.getProjection()!;
+      readHit.mockResolvedValueOnce(null).mockResolvedValueOnce({ frame: projected, hit: projected.objects[0]! });
+      const opening = h.controller.open();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await opening).toBe(true);
+
+      h.overlay.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 500, clientY: 285 });
+      h.overlay.dispatch("pointerup", { pointerId: 1, clientX: 500, clientY: 285 });
+      await vi.waitFor(() => expect(h.onAttachSample).toHaveBeenCalledTimes(1));
+      expect(readHit.mock.calls).toEqual([[0.5, 0.5], [0.5, 0.5]]);
+      expect(h.pickBridgeObject).not.toHaveBeenCalled();
+      expect(h.onAttachSample.mock.calls[0]![0].verifiedEntityBinding?.entityId).toBe("hero_mech");
       h.controller.dispose();
     });
 
