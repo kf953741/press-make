@@ -10,8 +10,12 @@ const FIXED_STEP_LOOP_RE =
   /\bwhile\s*\([^)]*(?:\b(?:accumulator|acc|accumSec|fixedAccum(?:ulator)?)\b[^)]*>=|>=\s*(?:FIXED_DT|FIXED_STEP|STEP|DT|HARBOR_FIXED_DT|dt0)\b)[^)]*\)/;
 const RAF_RE = /\brequestAnimationFrame\b/;
 const INTERPOLATION_EVIDENCE_RE =
-  /\bcreateFixedStepPresentation\b|\blerpPresentation(?:Value|Angle)\b|\.\s*present\s*\(|\b(?:accumulator|acc|accumSec|fixedAccum(?:ulator)?)\s*\/\s*[A-Za-z_$][\w$.()]*/;
-const ALPHA_RATIO_RE = /\b(?:alpha|interp(?:olation)?)\s*=\s*[^;\n]*\//;
+  /\bcreateFixedStepPresentation\b|\blerpPresentation(?:Value|Angle)\b|\.\s*present\s*\(|\b(?:accumulator|acc|accumSec|fixedAccum(?:ulator)?)\s*\/\s*(?:[A-Za-z_$][\w$.()]*|\(\s*1\s*\/\s*\d+(?:\.\d+)?\s*\))/;
+const STEP_OR_ACCUM_IDENT_SRC =
+  "(?:accumulator|accumSec|accumulated|accum|acc|fixedAccum(?:ulator)?|simAccum|stepAccum|timeAccum|remainder|FIXED_DT|FIXED_STEP|FIXED_TIMESTEP|HARBOR_FIXED_DT|STEP_DT|STEP_SEC|SIM_DT|SIM_STEP|TICK_DT|STEP|DT|fixedDt|fixedStep|fixedTimestep|stepDt|stepSec|simDt|simStep|tickDt|dt0)";
+const ALPHA_RATIO_RE = new RegExp(
+  `\\b(?:alpha|interp(?:olation)?)\\s*=\\s*[^;\\n]*(?:\\b${STEP_OR_ACCUM_IDENT_SRC}\\b\\s*\\)?\\s*\\/|\\/\\s*\\(?\\s*(?:[\\w$]+\\.)*${STEP_OR_ACCUM_IDENT_SRC}\\b)`,
+);
 const COMMENT_BLOCK_RE = /\/\*[\s\S]*?\*\//g;
 const COMMENT_LINE_RE = /\/\/[^\n]*/g;
 const SOURCE_FILE_RE = /\.(?:ts|tsx|js|mjs|mts)$/i;

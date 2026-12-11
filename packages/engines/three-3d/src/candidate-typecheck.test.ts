@@ -357,4 +357,122 @@ describe("Three.js candidate semantic typecheck gate", () => {
     expect(clean.ok).toBe(true);
     expect(clean.issues).toEqual([]);
   });
+
+  it("still flags uninterpolated loops when unrelated alpha division like opacity / 255 is present", async () => {
+    const engine = new Three3DEngineAdapter();
+    const dir = await makeTempDir("pm-tc-alpha-opacity-");
+    await engine.scaffold(dir, "blank", "Opacity Alpha Guard");
+
+    const misleadingMain = [
+      "const FIXED_DT = 1 / 60;",
+      "let accumulator = 0;",
+      "let posX = 0;",
+      "export function toAlpha(opacity: number): number {",
+      "  const alpha = opacity / 255;",
+      "  return alpha;",
+      "}",
+      "function animate() {",
+      "  requestAnimationFrame(animate);",
+      "  accumulator += 1 / 120;",
+      "  while (accumulator >= FIXED_DT) {",
+      "    posX += 1;",
+      "    accumulator -= FIXED_DT;",
+      "  }",
+      "  void posX;",
+      "}",
+      "requestAnimationFrame(animate);",
+    ].join("\n");
+    await writeFile(path.join(dir, "src", "main.ts"), misleadingMain, "utf8");
+
+    const report = await engine.validate(dir, LIMITS);
+    expect(report.ok).toBe(true);
+    expect(report.issues).toContainEqual(
+      expect.objectContaining({
+        severity: "warning",
+        code: "UNINTERPOLATED_FIXED_STEP_LOOP",
+        file: "src/main.ts",
+      }),
+    );
+  });
+
+  it("never escalates 51+ pure warnings into an error or blocks valid builds, and prioritizes errors over warnings", async () => {
+    const engine = new Three3DEngineAdapter();
+    const dir = await makeTempDir("pm-tc-55-warnings-");
+    const outDir = await makeTempDir("pm-tc-55-warnings-out-");
+    await engine.scaffold(dir, "blank", "Many Warnings Valid Build");
+
+    const imports: string[] = [];
+    for (let i = 0; i < 55; i++) {
+      const name = `loop_${String(i).padStart(2, "0")}`;
+      imports.push(`import { run_${name} } from "./${name}.js";`);
+      const loopFile = [
+        "const FIXED_DT = 1 / 60;",
+        `export function run_${name}(): number {`,
+        "  let accumulator = 0;",
+        "  let x = 0;",
+        "  const step = () => {",
+        "    requestAnimationFrame(step);",
+        "    accumulator += 1 / 120;",
+        "    while (accumulator >= FIXED_DT) {",
+        "      x += 1;",
+        "      accumulator -= FIXED_DT;",
+        "    }",
+        "  };",
+        "  void step;",
+        "  return x;",
+        "}",
+      ].join("\n");
+      await writeFile(path.join(dir, "src", `${name}.ts`), loopFile, "utf8");
+    }
+    const calls = Array.from({ length: 55 }, (_, i) => `run_loop_${String(i).padStart(2, "0")}()`).join(" + ");
+    await writeFile(
+      path.join(dir, "src", "main.ts"),
+      `${imports.join("\n")}\nexport const total = ${calls};\n`,
+      "utf8",
+    );
+
+    const validated = await engine.validate(dir, LIMITS);
+    expect(validated.ok).toBe(true);
+    expect(validated.issues.some((i) => i.severity === "error")).toBe(false);
+    expect(validated.issues).toHaveLength(50);
+    expect(validated.issues.at(-1)).toMatchObject({
+      severity: "warning",
+      code: "TYPECHECK_WARNINGS_OMITTED",
+      message: "Additional 6 warning(s) omitted",
+    });
+
+    // Valid project with 55 warnings must still bundle cleanly without CandidateTypecheckError!
+    const built = await engine.validateAndBuild(dir, outDir, LIMITS);
+    expect(built.validation.ok).toBe(true);
+    expect(built.artifact).toBeDefined();
+    expect(existsSync(path.join(outDir, "assets", "main.js"))).toBe(true);
+
+    // Adding 1 real TS error sorted alphabetically AFTER all 55 warnings must fail and preserve the error first.
+    await writeFile(
+      path.join(dir, "src", "z_broken.ts"),
+      "export const broken: number = 'not-a-number';\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(dir, "src", "main.ts"),
+      `${imports.join("\n")}\nimport { broken } from "./z_broken.js";\nexport const total = broken + ${calls};\n`,
+      "utf8",
+    );
+
+    const outDirFail = await makeTempDir("pm-tc-55-warnings-fail-out-");
+    const failed = await engine.validateAndBuild(dir, outDirFail, LIMITS);
+    expect(failed.validation.ok).toBe(false);
+    expect(failed.artifact).toBeUndefined();
+    expect(failed.validation.issues).toHaveLength(50);
+    expect(failed.validation.issues[0]).toMatchObject({
+      severity: "error",
+      code: "TYPECHECK_ERROR",
+      file: "src/z_broken.ts",
+    });
+    expect(failed.validation.issues.at(-1)).toMatchObject({
+      severity: "warning",
+      code: "TYPECHECK_WARNINGS_OMITTED",
+      message: "Additional 7 warning(s) omitted",
+    });
+  });
 });

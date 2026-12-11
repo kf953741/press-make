@@ -56,6 +56,87 @@ describe("run-builder CLI argument and macOS signing configuration", () => {
     expect(plan.stageEnv.APPLE_ID).toBeUndefined();
   });
 
+  it("requires secure online TSA timestamps and full file coverage on --dir whenever Apple notarization credentials are active", () => {
+    const keychainPlan = createBuilderInvocation({
+      platform: "darwin",
+      arch: "arm64",
+      isDirOnly: true,
+      signing,
+      env: { APPLE_NOTARY_KEYCHAIN_PROFILE: "pressmake-notary" },
+    });
+
+    expect(keychainPlan.shouldNotarize).toBe(true);
+    expect(keychainPlan.requireMacTimestamp).toBe(true);
+    expect(keychainPlan.builderArgs).toEqual([
+      "--config",
+      "electron-builder.yml",
+      "--publish",
+      "never",
+      "--config.forceCodeSigning=true",
+      "--config.directories.output=../release/signed",
+      "--mac",
+      "dir",
+      "--arm64",
+    ]);
+    expect(keychainPlan.builderArgs.some((arg) => arg.includes("timestamp=none"))).toBe(false);
+    expect(keychainPlan.builderArgs.some((arg) => arg.includes("signIgnore"))).toBe(false);
+    expect(keychainPlan.stageEnv.APPLE_NOTARY_KEYCHAIN_PROFILE).toBeUndefined();
+    expect(keychainPlan.builderEnv.APPLE_NOTARY_KEYCHAIN_PROFILE).toBe("pressmake-notary");
+
+    const appleIdPlan = createBuilderInvocation({
+      platform: "darwin",
+      arch: "arm64",
+      isDirOnly: true,
+      signing,
+      env: {
+        APPLE_ID: "dev@example.com",
+        APPLE_APP_SPECIFIC_PASSWORD: "app-password",
+        APPLE_TEAM_ID: signing.team,
+        PRESSMAKE_MAC_TIMESTAMP: "0",
+      },
+    });
+    expect(appleIdPlan.shouldNotarize).toBe(true);
+    expect(appleIdPlan.requireMacTimestamp).toBe(true);
+    expect(appleIdPlan.builderArgs.some((arg) => arg.includes("timestamp=none"))).toBe(false);
+    expect(appleIdPlan.builderArgs.some((arg) => arg.includes("signIgnore"))).toBe(false);
+  });
+
+  it("allows fast local --dir builds to skip timestamps only when notarization is explicitly opted out via PRESSMAKE_MAC_SKIP_NOTARIZE=1", () => {
+    const fastLocalPlan = createBuilderInvocation({
+      platform: "darwin",
+      arch: "arm64",
+      isDirOnly: true,
+      signing,
+      env: {
+        APPLE_NOTARY_KEYCHAIN_PROFILE: "pressmake-notary",
+        PRESSMAKE_MAC_SKIP_NOTARIZE: "1",
+      },
+    });
+
+    expect(fastLocalPlan.shouldNotarize).toBe(false);
+    expect(fastLocalPlan.requireMacTimestamp).toBe(false);
+    expect(fastLocalPlan.builderArgs).toContain("--config.mac.timestamp=none");
+    expect(fastLocalPlan.builderArgs).toContain(`--config.mac.signIgnore=${MAC_DIR_NON_MACHO_SIGN_IGNORE}`);
+    expect(fastLocalPlan.builderEnv.PRESSMAKE_MAC_SKIP_NOTARIZE).toBe("1");
+    expect(fastLocalPlan.builderEnv.PRESSMAKE_MAC_EXPECTED_TEAM).toBe(signing.team);
+    expect(fastLocalPlan.builderEnv.CSC_NAME).toBe(signing.name);
+
+    // Formal dmg/zip releases NEVER skip timestamps even when PRESSMAKE_MAC_SKIP_NOTARIZE=1
+    const releaseSkippedNotarize = createBuilderInvocation({
+      platform: "darwin",
+      arch: "arm64",
+      isDirOnly: false,
+      signing,
+      env: {
+        APPLE_NOTARY_KEYCHAIN_PROFILE: "pressmake-notary",
+        PRESSMAKE_MAC_SKIP_NOTARIZE: "1",
+      },
+    });
+    expect(releaseSkippedNotarize.shouldNotarize).toBe(false);
+    expect(releaseSkippedNotarize.requireMacTimestamp).toBe(true);
+    expect(releaseSkippedNotarize.builderArgs.some((arg) => arg.includes("timestamp=none"))).toBe(false);
+  });
+
   it("restores full online timestamps and file coverage on --dir when PRESSMAKE_MAC_TIMESTAMP=1", () => {
     const plan = createBuilderInvocation({
       platform: "darwin",

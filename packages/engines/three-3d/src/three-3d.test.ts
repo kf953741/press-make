@@ -331,9 +331,12 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       currentSim = sim;
       const scene = new VoxelArenaThreeScene(container, sim, () => input, noop);
       try {
+        const readHeroWorldX = () =>
+          scene.projectObjects().find((obj) => obj.objectId === "hero-mech")?.worldPos?.x;
+
         // Phase A: Cold-start control run under SwiftShader-like slow frames (55ms -> 3 ticks/frame).
-        scene.resetTiming();
         sim.start();
+        scene.resetTiming();
         (globalThis as { __pmSampleNow?: () => void }).__pmSampleNow?.();
         let now = 1000;
         for (let frame = 0; frame < 10; frame++) {
@@ -343,28 +346,48 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
         const ctrlSamples = recorded.splice(0, recorded.length);
         expect(ctrlSamples.map((s) => s.tick)).toEqual(Array.from({ length: 29 }, (_, i) => i));
 
-        // Phase B: Input run with non-aligned deltas leaving fractional accumulator residue.
+        // Phase B: Input run driving the mech far to the right with non-aligned deltas leaving fractional accumulator residue.
         input.right = true;
         input.boost = true;
-        for (const deltaMs of [24, 58, 22, 61, 29, 55, 27, 58]) {
+        for (const deltaMs of [24, 58, 22, 61, 29, 55, 27, 58, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50]) {
           now += deltaMs;
           scene.stepFrame(now);
         }
-        expect(sim.state.player.x).toBeGreaterThan(1);
+        expect(sim.state.player.x).toBeGreaterThan(8);
+        expect(readHeroWorldX()).toBeGreaterThan(7);
         expect(sim.state.boostCharge).toBeLessThan(0.95);
 
-        // Phase C: Restart with shifted slow-frame cadence (67ms/frame).
+        // Phase C: Restart (sim.restart BEFORE scene.resetTiming) -> first frame & 120Hz half-step frame must stay at spawn x=0 with zero flash-back!
         recorded.length = 0;
         input.right = false;
         input.boost = false;
-        scene.resetTiming();
         sim.restart(42, true);
+        scene.resetTiming(42);
         (globalThis as { __pmSampleNow?: () => void }).__pmSampleNow?.();
+
+        // Immediately after restart (before any stepFrame), rendered mech must already be at spawn x=0.
+        expect(readHeroWorldX()).toBe(0);
 
         let restartNow = now + 180;
         scene.stepFrame(restartNow);
-        // First frame after resetTiming() must step exactly 1 tick (no leftover accumulator burst).
+        // First frame after resetTiming() must step exactly 1 tick (no leftover accumulator burst) and render strictly at spawn x=0.
         expect(sim.state.tick).toBe(1);
+        expect(readHeroWorldX()).toBe(0);
+
+        // Half-step 120Hz frame (8.333ms -> alpha = 0.5, 0 sim steps) must also render strictly at spawn x=0 (never 6.2!).
+        scene.stepFrame(restartNow + 1000 / 120);
+        expect(sim.state.tick).toBe(1);
+        expect(readHeroWorldX()).toBe(0);
+
+        // Now reset again for the deterministic shifted-cadence parity check (67ms/frame).
+        recorded.length = 0;
+        sim.restart(42, true);
+        scene.resetTiming(42);
+        (globalThis as { __pmSampleNow?: () => void }).__pmSampleNow?.();
+        restartNow += 100;
+        scene.stepFrame(restartNow);
+        expect(sim.state.tick).toBe(1);
+        expect(readHeroWorldX()).toBe(0);
         for (let frame = 0; frame < 8; frame++) {
           restartNow += 67;
           scene.stepFrame(restartNow);
@@ -384,8 +407,8 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
         // A presentation freeze cannot change the state for identical replay inputs.
         const headless = new VoxelArenaSim(tuning, 42);
         headless.start();
-        scene.resetTiming();
         sim.restart(42, true);
+        scene.resetTiming(42);
         const replayInput = { ...input, right: true, boost: true };
         for (let i = 0; i < 120; i++) {
           scene.stepSimulation(replayInput);
@@ -400,6 +423,13 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     } finally {
       vi.unstubAllGlobals();
     }
+
+    // Verify voxel-arena/src/main.ts always resets sim state before threeScene.resetTiming().
+    const voxelMainSource = await readFile(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../templates/voxel-arena/src/main.ts"),
+      "utf8",
+    );
+    expect(voxelMainSource).not.toMatch(/threeScene\.resetTiming\([^)]*\);\s*handleEvents\(\s*sim\.(?:restart|start|selectUpgrade)\(/);
 
     // Also verify voxel-arena scaffolds, validates, and bundles @pressmake/game-sdk cleanly.
     const engine = new Three3DEngineAdapter();

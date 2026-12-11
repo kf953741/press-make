@@ -1180,23 +1180,49 @@ async function runTypecheck(options: CandidateTypecheckOptions): Promise<Candida
     });
   }
 
-  issues.sort((a, b) =>
+  const compareIssues = (a: ValidationIssue, b: ValidationIssue): number =>
     (a.file ?? "").localeCompare(b.file ?? "") ||
     (a.line ?? 0) - (b.line ?? 0) ||
-    a.message.localeCompare(b.message),
-  );
-  const capped = issues.length > MAX_REPORTED_ISSUES
-    ? [
-        ...issues.slice(0, MAX_REPORTED_ISSUES - 1),
-        {
-          severity: "error" as const,
-          code: "TYPECHECK_ERROR",
-          message: `Additional ${issues.length - (MAX_REPORTED_ISSUES - 1)} TypeScript diagnostic(s) omitted`,
-        },
-      ]
-    : issues;
+    a.message.localeCompare(b.message);
 
-  const ok = !capped.some((i) => i.severity === "error");
+  const errorIssues = issues.filter((i) => i.severity === "error").sort(compareIssues);
+  const warningIssues = issues.filter((i) => i.severity !== "error").sort(compareIssues);
+  const ok = errorIssues.length === 0;
+
+  let capped: ValidationIssue[];
+  if (errorIssues.length + warningIssues.length <= MAX_REPORTED_ISSUES) {
+    capped = [...errorIssues, ...warningIssues];
+  } else if (errorIssues.length > MAX_REPORTED_ISSUES) {
+    const keptErrors = Math.max(0, MAX_REPORTED_ISSUES - 1);
+    const omittedErrors = errorIssues.length - keptErrors;
+    capped = [
+      ...errorIssues.slice(0, keptErrors),
+      {
+        severity: "error" as const,
+        code: "TYPECHECK_ERROR",
+        message:
+          warningIssues.length > 0
+            ? `Additional ${omittedErrors} TypeScript error(s) and ${warningIssues.length} warning(s) omitted`
+            : `Additional ${omittedErrors} TypeScript diagnostic(s) omitted`,
+      },
+    ];
+  } else if (errorIssues.length === MAX_REPORTED_ISSUES) {
+    capped = [...errorIssues];
+  } else {
+    const remainingSlots = MAX_REPORTED_ISSUES - errorIssues.length;
+    const keptWarnings = Math.max(0, remainingSlots - 1);
+    const omittedWarnings = warningIssues.length - keptWarnings;
+    capped = [
+      ...errorIssues,
+      ...warningIssues.slice(0, keptWarnings),
+      {
+        severity: "warning" as const,
+        code: "TYPECHECK_WARNINGS_OMITTED",
+        message: `Additional ${omittedWarnings} warning(s) omitted`,
+      },
+    ];
+  }
+
   if (resultCache.size >= MAX_RESULT_CACHE) {
     const oldest = resultCache.keys().next().value;
     if (oldest !== undefined) resultCache.delete(oldest);

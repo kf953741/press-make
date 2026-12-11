@@ -100276,7 +100276,16 @@ function createTitle({ emit: emit3, reduced }) {
       return new Promise((done) => { resolve = done; });
     },
     start,
-    setLoading(progress) { if (progress >= 1) ready = true; }
+    setLoading(progress) { if (progress >= 1) ready = true; },
+    dispose() {
+      cancelAnimationFrame(pollId);
+      clearTimeout(finishId);
+      pollId = 0;
+      finishId = 0;
+      visible = false;
+      leaving = false;
+      resolve = null;
+    }
   };
 }
 
@@ -100881,10 +100890,9 @@ function createMoments2({ root, hudEl, toastsEl, game, reduced }) {
 
 // src/ui/index.js
 var PREFS_KEY = "frostburn.ui";
-var escGuard = false;
+var escGuardCleanup = null;
 function installEscapeGuard(target = window) {
-  if (escGuard) return;
-  escGuard = true;
+  if (escGuardCleanup) return escGuardCleanup;
   const eat = (ev) => {
     if (ev.code === "Escape") {
       if (ev.type === "keydown" && !ev.repeat && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
@@ -100896,6 +100904,12 @@ function installEscapeGuard(target = window) {
   };
   target.addEventListener("keydown", eat, true);
   target.addEventListener("keyup", eat, true);
+  escGuardCleanup = () => {
+    target.removeEventListener("keydown", eat, true);
+    target.removeEventListener("keyup", eat, true);
+    escGuardCleanup = null;
+  };
+  return escGuardCleanup;
 }
 function createPrefs(storage2) {
   let data = { uses: {}, quality: 2, muted: false };
@@ -100978,7 +100992,7 @@ function initUI({ root, game, sim, prefs, host: host2 } = {}) {
       emit3("respawn", {});
     }
   };
-  installEscapeGuard(window);
+  const removeEscGuard = installEscapeGuard(window);
   window.addEventListener("keydown", onKey, true);
   const ui = {
     root,
@@ -101044,6 +101058,12 @@ function initUI({ root, game, sim, prefs, host: host2 } = {}) {
     },
     clearMoments() {
       moments.clear();
+    },
+    dispose() {
+      window.removeEventListener("keydown", onKey, true);
+      removeEscGuard?.();
+      title.dispose?.();
+      if (root) root.innerHTML = "";
     },
     hud,
     moments,
@@ -103000,6 +103020,23 @@ function createAudio(opts = {}) {
     /** True while a background track is set (the simulation's radio should stay quiet). */
     get hasTrack() {
       return !!track.url;
+    },
+    dispose() {
+      if (track.el) {
+        try {
+          track.el.pause();
+        } catch {
+        }
+        track.el = null;
+        track.wired = false;
+      }
+      if (ctx && !opts.context && typeof ctx.close === "function") {
+        ctx.close().catch(() => {
+        });
+      }
+      ctx = null;
+      graph = null;
+      unlocked = false;
     }
   };
   if (opts.context) build2();
@@ -103129,7 +103166,6 @@ var noMusic = !!document.querySelector('meta[name="fb-music"][content="off"]');
 var canvas = document.getElementById("fb");
 var uiRoot = document.getElementById("fb-ui");
 var graphicsStatus = "ready";
-window.__fb = Object.assign(window.__fb || {}, { ready: false, error: null });
 var TRICK_NAMES = [
   [/Varial Kickflip/g, "Heel Tweak"],
   [/360 Flip/g, "Toe Tweak"],
@@ -103146,525 +103182,685 @@ var TRICK_NAMES = [
   [/Ollie/g, "Pop"]
 ];
 var snowName = (n) => TRICK_NAMES.reduce((s, [re, to]) => s.replace(re, to), String(n ?? ""));
-try {
-  let titleCamera = function(t) {
-    const sp = world.features.spawn;
-    const z = HALF_L - 70 - t * 5 % 220, a = 0.25 * Math.sin(t * 0.07);
-    eye.set(sp.x + 26 * Math.sin(t * 0.05), R - 46 + 8 * Math.sin(t * 0.09), z);
-    at.set(sp.x, R - 70, z - 160);
-    upv.set(Math.sin(a), Math.cos(a), 0);
-    m4.lookAt(eye, at, upv).setPosition(eye);
-    m4.toArray(titleView.matrixWorld);
-    titleView.originX = eye.x;
-  }, openingDive = function() {
-    const sp = world.features.spawn, h = sp.heading, fx2 = -Math.sin(h), fz = -Math.cos(h);
-    const back = 6, fwd = 3, down = 20;
-    sim.setFuel(1);
-    sim.teleport(sp.x - fx2 * back, sp.y, sp.z - fz * back, h, { air: true, flying: true, velocity: [fx2 * fwd, -down, fz * fwd] });
-  }, start = function() {
-    if (started || graphicsStatus !== "ready") return;
-    started = true;
-    playTick = 0;
-    blend = 1;
-    window.dispatchEvent(new CustomEvent("fb:started"));
-    audio.unlock();
-    simAudio(isMuted());
-    sim.setControl(true);
-    sim.setFuel(1);
-    if (query.has("drop")) openingDive();
-    picture.sky.snap?.();
-  }, mouseLook = function(f, dt) {
-    const r = f.rider;
-    look2.idle += dt;
-    const flying = !!f.jet?.flying, aiming = flying && (locked() || look2.idle < 1.6);
-    const free = flying && r.present && (locked() || query.has("strafe"));
-    let camHeading = r.heading;
-    if (r.present) {
-      m4.fromArray(f.view.matrixWorld).decompose(lp, lq, one3);
-      lv.set(0, 0, -1).applyQuaternion(lq);
-      const theirs = Math.hypot(lv.x, lv.z) > 1e-3 ? Math.atan2(-lv.x, -lv.z) : r.heading;
-      if (free) {
-        if (!look2.free) {
-          look2.free = true;
-          look2.abs = theirs + look2.sy;
-          look2.set = look2.yaw;
-        }
-        for (const ev of f.events) if (ev.type === "axis") look2.abs = -look2.abs;
-        look2.abs = wrapA(look2.abs + wrapA(look2.yaw - look2.set));
-        look2.yaw = look2.sy = look2.set = wrapA(look2.abs - theirs);
-        camHeading = look2.abs;
-      } else {
-        look2.free = false;
-        if (flying && aiming) {
-          let dh = r.heading - look2.lastHeading;
-          dh = wrapA(dh);
-          if (Math.abs(dh) < 0.5) {
-            look2.yaw -= dh;
-            look2.sy -= dh;
-          }
-        }
-        camHeading = theirs + look2.sy;
-      }
-    }
-    look2.lastHeading = r.heading;
-    const steer = free ? wrapA(camHeading - r.heading) : look2.sy;
-    sim.setAim(Math.max(-1.2, Math.min(1.3, look2.sp)), Math.max(-1, Math.min(1, steer * AIM_STEER)), aiming || free, camHeading, free);
-    if (!flying && r.agl < 3 && look2.pitch > 0.5) look2.pitch = 0.5;
-    if (look2.idle > 1.6 && r.speed > 3 && !free && !(flying && locked())) {
-      const k = Math.min(1, dt * 2.2);
-      look2.yaw -= look2.yaw * k;
-      look2.pitch -= look2.pitch * k;
-    }
-    const e = Math.min(1, dt * 18);
-    let dy = look2.yaw - look2.sy;
-    dy = Math.atan2(Math.sin(dy), Math.cos(dy));
-    look2.sy += dy * e;
-    look2.sp += (look2.pitch - look2.sp) * e;
-    look2.sz += (look2.zoom - look2.sz) * Math.min(1, dt * 10);
-    if (!r.present || Math.abs(look2.sy) < 1e-4 && Math.abs(look2.sp) < 1e-4 && Math.abs(look2.sz - 1) < 1e-3) return;
-    m4.fromArray(f.view.matrixWorld).decompose(lp, lq, one3);
-    lpivot.set(r.position[0], r.position[1] + 1, r.position[2]);
-    lv.copy(lp).sub(lpivot);
-    lq2.setFromAxisAngle(Y_AXIS, look2.sy);
-    lv.applyQuaternion(lq2);
-    lq.premultiply(lq2);
-    lright.set(1, 0, 0).applyQuaternion(lq);
-    lright.y = 0;
-    if (lright.lengthSq() > 1e-6) {
-      lq2.setFromAxisAngle(lright.normalize(), look2.sp);
-      lv.applyQuaternion(lq2);
-      lq.premultiply(lq2);
-    }
-    lp.copy(lpivot).addScaledVector(lv, look2.sz);
-    m4.compose(lp, lq, one3.set(1, 1, 1)).toArray(f.view.matrixWorld);
-  };
-  installEscapeGuard();
-  // Decode scans while the terrain and the graphics device are being prepared.
-  const sceneScans = loadAlpineScans();
-  performance.mark("alpine:graphics-and-assets:start");
-  const [terrainData, initialStage] = await Promise.all([
-    loadTerrainData(),
-    createStage(canvas),
-    sceneScans
-  ]);
-  let stage = initialStage;
-  const world = createWorld(terrainData);
-  let storage = null;
-  try { storage = window.localStorage; } catch {}
-  const prefs = createPrefs(storage);
-  let runSeed = Number(query.get("seed") ?? 42), runSceneId = query.get("scene") || "alpine-ridge";
-  let started = query.has("notitle");
-  let activeRiderId = query.get("rider") || (() => { try { return storage?.getItem("pm_rider"); } catch { return null; } })() || "corvus-x";
-  const quality = query.has("q") ? Number(query.get("q")) : prefs.data.quality ?? 2;
-  const makePicture = (targetStage, quality, recovering = false) => createPicture(targetStage, world, {
-    quality,
-    maxPixelRatio: recovering ? 1 : undefined,
-    post: !query.has("nopost"),
-    fx: !query.has("nofx"),
-    rider: !query.has("norider"),
-    riderOpts: { base: `/assets/fb/riders/${encodeURIComponent(activeRiderId)}/` },
-    riderId: activeRiderId,
-    grass: !query.has("nograss"),
-    // Board ribbons are off by default. Use ?ribbon to show them.
-    fxDisable: query.has("ribbon") ? ["aura"] : ["aura", "ribbon"]
-  });
-  // The native scene has its own rider, terrain and textures. Prepare it
-  // while the legacy simulation finishes loading its collision geometry.
-  const [sim, initialPicture] = await Promise.all([
-    createSim({ world }).then(sim => {
-      sim.setControl(false, { freeze: true });
-      performance.mark("alpine:simulation:ready");
-      return sim;
-    }),
-    makePicture(stage, quality).then(async picture => {
-      performance.mark("alpine:scene-assets:ready");
-      if (stage.renderer.backend?.isWebGPUBackend && !query.has("nowarm")) {
-        performance.mark("alpine:scene-pipelines:start");
-        await picture.preparePipelines();
-        performance.mark("alpine:scene-pipelines:end");
-      }
-      return picture;
-    })
-  ]);
-  let picture = initialPicture;
-  const audio = createAudio();
-  const game = createGame({ world, sim });
-  const ui = initUI({ root: uiRoot, game, sim, prefs, host });
-  uiRoot.style.zIndex = "20001";
-  if (!started) ui.showTitle({ loading: true, onStart: () => start() });
-  function restoreSceneProps(view) {
-    if (query.has("solid")) {
-      sim.tuning.solids = true;
-      sim.setSolids(view.props.colliders);
-    }
-    if (query.has("beams")) view.props.beacons.setBeams?.(true);
-    game.state.beacons.forEach((lit, i) => lit && view.props.beacons.setLit(i, true, true));
-  }
-  restoreSceneProps(picture);
-  if (stage.lost) throw new Error("Graphics device lost before the first frame");
-  const ringAt = (e) => world.features.rings?.[e.chain]?.[e.index] ?? world.features.rings?.[e.chain]?.rings?.[e.index];
-  game.on("ring", (e) => {
-    picture.props.rings.setCollected(e.chain, e.index, true);
-    audio.event("ring", e);
-    const r = ringAt(e);
-    if (r) picture.fx?.emit("ring", { position: [r.x, r.y, r.z], radius: r.radius, colour: e.colour });
-  });
-  game.on("next", (e) => {
-    if (e.prevChain >= 0) picture.props.rings.setNext(e.prevChain, -1);
-    if (e.chain >= 0) {
-      picture.props.rings.setNext(e.chain, e.index);
-      picture.props.rings.pulse(e.chain, e.index, 0.6);
-    }
-  });
-  game.on("chain", (e) => audio.event("chain", e));
-  game.on("ringsReset", (e) => picture.props.rings.reset(e.chain));
-  game.on("beacon", (e) => {
-    picture.props.beacons.setLit(e.index, true);
-    audio.event("beacon", e);
-    const b = world.features.beacons[e.index];
-    if (b) picture.fx?.emit("beacon", { position: [b.x, b.y ?? world.height(b.x, b.z), b.z] });
-  });
-  game.on("allBeacons", (e) => {
-    audio.event("allBeacons", e);
-    picture.fx?.emit("wake", {});
-    picture.sky.setWake?.(1);
-  });
-  game.on("record", (e) => {
-    audio.event("record", e);
-    picture.fx?.emit("record", {});
-  });
-  game.on("bonus", (e) => audio.event("callout", e));
-  game.on("drop", (e) => audio.event("drop", e));
-  const simAudio = () => {};
-  const isMuted = () => !!ui.muted || host.muted;
-  const applyMute = () => {
-    audio.setMuted(isMuted());
-    simAudio(isMuted());
-  };
-  ui.on("mute", applyMute);
-  host.onMute(applyMute);
-  const autores = createAutoRes({ apply: (scale3) => picture.setScale(scale3), enabled: !query.has("noautores") });
-  window.__fb.autores = autores;
-  ui.on("quality", (q) => {
-    picture.setQuality(q.level);
-    autores.reset();
-  });
-  audio.setMuted(isMuted());
-  let interfacePaused = false;
-  const applyPause = () => audio.setPaused(document.hidden || host.paused || interfacePaused || graphicsStatus !== "ready");
-  const applyControl = () => sim.setControl(started && !interfacePaused && !host.paused && graphicsStatus === "ready", { freeze: true });
-  const setPaused = (paused) => {
-    interfacePaused = paused;
-    sim.setJetHold(false);
-    applyControl();
-    if (paused) document.exitPointerLock?.();
-    applyPause();
-  };
-  document.addEventListener("visibilitychange", applyPause);
-  addEventListener("pagehide", () => game.save());
-  const titleView = { matrixWorld: new Float32Array(16), fov: 62, originX: 0 };
-  const m4 = new Matrix4(), eye = new Vector3(), at = new Vector3(), upv = new Vector3();
-  const qa = new Quaternion(), qb = new Quaternion(), pa = new Vector3(), pb = new Vector3(), one3 = new Vector3(1, 1, 1);
-  let blend = started ? 1 : 0;
-  const titleFrame = { time: 0, dt: 0, view: titleView, events: [], rider: { present: false, position: [0, 0, 0], velocity: [0, 0, 0], speed: 0, forward: [0, 0, -1], up: [0, 1, 0], grounded: false, airTime: 0, carve: 0, state: "idle" }, jet: { on: false, thrust: 0, fuel: 1, pitch: 0, bank: 0 } };
-  if (started) {
-    sim.setControl(true);
-    if (query.has("drop")) openingDive();
-    addEventListener("keydown", () => {
-      audio.unlock();
-      simAudio(isMuted());
-    }, { once: true });
-  }
-  host.onPause((p) => {
-    applyPause();
-    if (!started) return;
-    applyControl();
-    if (p) {
-      try {
-        document.exitPointerLock?.();
-      } catch {
-      }
-    }
-  });
-  const ZOOM_NEAR = 0.55, ZOOM_FAR = 2.2;
-  const look2 = { yaw: 0, pitch: 0, sy: 0, sp: 0, zoom: ZOOM_FAR, sz: ZOOM_FAR, idle: 9, sens: 26e-4, free: false, abs: 0, set: 0 };
-  const lq = new Quaternion(), lq2 = new Quaternion(), lv = new Vector3(), lp = new Vector3(), lright = new Vector3(), lpivot = new Vector3();
-  const Y_AXIS = new Vector3(0, 1, 0);
-  const locked = () => !!document.pointerLockElement;
-  addEventListener("mousedown", (ev) => {
-    if (!started || graphicsStatus !== "ready" || ui.titleVisible || locked() || ev.button !== 0) return;
-    if (ev.target?.closest?.("button, a, input, [role=button]")) return;
-    try {
-      const p = document.documentElement.requestPointerLock?.();
-      p?.catch?.(() => {
-      });
-    } catch {
-    }
-  }, true);
-  addEventListener("mousemove", (ev) => {
-    if (!started || !(locked() || ev.buttons)) return;
-    look2.yaw -= ev.movementX * look2.sens;
-    look2.pitch = Math.max(-1.05, Math.min(frame2?.rider?.agl > 3 ? 1.3 : 0.5, look2.pitch - ev.movementY * look2.sens));
-    look2.yaw = Math.atan2(Math.sin(look2.yaw), Math.cos(look2.yaw));
-    look2.idle = 0;
-  }, true);
-  addEventListener("wheel", (ev) => {
-    if (started && !ui.titleVisible) {
-      look2.zoom = Math.max(ZOOM_NEAR, Math.min(ZOOM_FAR, look2.zoom * Math.exp(ev.deltaY * 12e-4)));
-    }
-  }, { passive: true, capture: true });
-  addEventListener("keydown", (ev) => {
-    if (ev.code === "KeyC" && !ev.repeat) {
-      look2.yaw = 0;
-      look2.pitch = 0;
-      look2.zoom = ZOOM_FAR;
-      look2.idle = 9;
-    }
-  }, true);
-  const AIM_STEER = Number(query.get("aimsteer") ?? -1.8);
-  look2.lastHeading = 0;
-  const wrapA = (a) => Math.atan2(Math.sin(a), Math.cos(a));
-  const hud = query.has("hud") ? uiRoot.appendChild(Object.assign(document.createElement("pre"), { style: "position:absolute;left:12px;bottom:120px;margin:0;font:600 13px/1.3 ui-monospace,Menlo,monospace;color:#fff;text-shadow:0 1px 3px #000" })) : null;
-  const yawState = { yaw: 0 };
-  const axisRoll = { elapsed: 1, direction: 1 };
-  let frame2 = sim.frame, frames = 0, playTick = 0, time2 = 0;
-  const lastEvents = [];
-  let attemptedGraphicsRecovery = false;
-  function setGraphicsStatus(status) {
-    graphicsStatus = status;
-    applyControl();
-    applyPause();
-    window.dispatchEvent(new CustomEvent("fb:graphics-status", { detail: status }));
-  }
-  function disposeGraphics(targetStage, targetPicture) {
-    try {
-      targetPicture?.dispose();
-    } catch (error) {
-      console.warn("[alpine-drift] Could not release the old scene:", error);
-    }
-    try {
-      targetStage?.dispose();
-    } catch (error) {
-      console.warn("[alpine-drift] Could not release the old renderer:", error);
-    }
-  }
-  async function recoverGraphics(info) {
-    if (graphicsStatus !== "ready") return;
-    sim.setJetHold(false);
-    document.exitPointerLock?.();
-    if (attemptedGraphicsRecovery) {
-      setGraphicsStatus("unavailable");
-      disposeGraphics(stage, picture);
-      return;
-    }
-    attemptedGraphicsRecovery = true;
-    setGraphicsStatus("recovering");
-    console.warn(`[alpine-drift] ${info.api} device lost. Restoring the scene with WebGL2.`);
-    const nextCanvas = canvas.cloneNode(false);
-    canvas.replaceWith(nextCanvas);
-    canvas = nextCanvas;
-    let nextStage, nextPicture;
-    try {
-      disposeGraphics(stage, picture);
-      // Keep physics frozen and let the recovery panel paint before rebuilding GPU resources.
-      await new Promise(requestAnimationFrame);
-      nextStage = await createStage(canvas, { forceWebGL: true });
-      nextPicture = await makePicture(nextStage, ui.quality ?? quality, true);
-      restoreSceneProps(nextPicture);
-      const current = started ? frame2 : titleFrame;
-      nextPicture.update({ ...current, dt: 0, events: [] });
-      nextStage.render(current.view);
-      await new Promise(requestAnimationFrame);
-      if (nextStage.lost) throw new Error("WebGL2 context was lost during recovery");
-      stage = nextStage;
-      picture = nextPicture;
-      Object.assign(window.__fb, { stage, picture });
-      stage.onGraphicsLost((details) => void recoverGraphics(details));
-      autores.reset();
-      setGraphicsStatus("ready");
-    } catch (error) {
-      setGraphicsStatus("unavailable");
-      console.warn("[alpine-drift] Could not restore graphics:", error);
-      disposeGraphics(nextStage, nextPicture);
-    }
-  }
-  titleCamera(0);
-  picture.update(titleFrame);
-  performance.mark("alpine:pipelines:start");
-  if (stage.renderer.backend?.isWebGPUBackend && !query.has("nowarm")) picture.warm(titleView);
-  performance.mark("alpine:pipelines:end");
-  try {
-    audio.prepare();
+async function runAlpinePlayBoot() {
+  const bootGuard = window.__PM_ALPINE_BOOT__ ?? null;
+  const bootToken = bootGuard?.token ?? null;
+  const isBootCancelled = () =>
+    window.__PM_ALPINE_BOOT_ABORT__ === true ||
+    Boolean(bootGuard?.aborted || bootGuard?.signal?.aborted) ||
+    (bootToken !== null && Boolean(window.__PM_ALPINE_BOOT__) && window.__PM_ALPINE_BOOT__.token !== bootToken);
+  if (isBootCancelled() || !canvas || !uiRoot) return;
+  window.__fb = Object.assign(window.__fb || {}, { ready: false, error: null });
 
-  } catch (e) {
-    console.warn("[frostburn] audio prepare", e);
-  }
-  ui.setLoading(1);
-  host.ready();
-  sim.loop((dt) => {
-    if (graphicsStatus !== "ready" || stage.lost || (started && (host.paused || interfacePaused))) return;
-    autores.tick(performance.now());
-    frame2 = sim.update(dt);
-    time2 += dt;
-    for (const e of frame2.events) {
-      if (e.type === "trick") e.name = snowName(e.name);
-      lastEvents.push(e);
-      if (lastEvents.length > 80) lastEvents.shift();
-    }
-    if (!started) {
-      titleFrame.time = time2;
-      titleFrame.dt = dt;
-      titleCamera(time2);
-      picture.update(titleFrame);
-      stage.render(titleView);
-      ui.update(titleFrame);
-      frames++;
-      return;
-    }
-    playTick++;
-    game.update(frame2);
-    const r = frame2.rider;
-    if (r.present) {
-      const x = wrapX(r.position[0]), z = r.position[2];
-      audio.update(frame2, { surface: world.material(x, z), altitude: r.position[1] - world.height(x, z), nearestRingDist: game.state.rings?.nextRing?.dist });
-    }
-    if (blend < 1) {
-      blend = Math.min(1, blend + dt / 0.6);
-      const k = blend * blend * (3 - 2 * blend);
-      m4.fromArray(titleView.matrixWorld).decompose(pa, qa, one3);
-      m4.fromArray(frame2.view.matrixWorld).decompose(pb, qb, one3);
-      pa.x = frame2.view.originX + (pa.x - titleView.originX);
-      m4.compose(pa.lerp(pb, k), qa.slerp(qb, k), one3.set(1, 1, 1)).toArray(frame2.view.matrixWorld);
-    }
-    mouseLook(frame2, dt);
-    if (frame2.events.some((event) => event.type === "axis")) {
-      axisRoll.elapsed = 0;
-      axisRoll.direction = look2.sy < 0 ? -1 : 1;
-    }
-    if (axisRoll.elapsed < 1) {
-      const progress = axisRoll.elapsed;
-      const eased = progress * progress * (3 - 2 * progress);
-      rollRig(frame2, axisRoll.direction * Math.PI * (1 - eased));
-      axisRoll.elapsed += dt;
-    }
-    picture.update(frame2, yawState);
-    stage.render(frame2.view);
-    ui.update(frame2);
-    frames++;
-    if (hud && frames % 6 === 0) {
-      hud.textContent = `${r.state} ${r.speed.toFixed(1)} m/s vy ${r.velocity[1].toFixed(1)} x ${r.position[0].toFixed(0)} y ${r.position[1].toFixed(1)} z ${r.position[2].toFixed(0)} agl ${r.agl?.toFixed(1)} fuel ${frame2.jet.fuel.toFixed(2)} sim ${sim.stats.simMs?.toFixed(2)} ours ${sim.stats.ourMs?.toFixed(2)}`;
-    }
-  });
-  let riderSwapRequest = 0;
-  Object.assign(window.__fb, {
-    sim,
-    stage,
-    world,
-    THREE: three_webgpu_exports,
-    picture,
-    game,
-    ui,
-    audio,
-    start,
-    setPaused,
-    resetRun(seed = runSeed, autoPlay = true, sceneId = runSceneId) {
-      if (graphicsStatus !== "ready") return;
-      runSeed = seed;
-      runSceneId = sceneId;
-      sim.setJetHold(false);
-      for (const code2 of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "KeyW", "KeyA", "KeyS", "KeyD", "Space", "ShiftLeft", "ShiftRight"]) {
-        sim.input.up(code2);
+  let stage = null;
+  let picture = null;
+  let sim = null;
+  let audio = null;
+  let ui = null;
+  let removeEscGuard = null;
+  let stopSimLoop = null;
+  const boundListeners = [];
+  const addManagedListener = (target, type, fn, opts) => {
+    target.addEventListener(type, fn, opts);
+    boundListeners.push(() => target.removeEventListener(type, fn, opts));
+  };
+  const disposedObjects = new WeakSet();
+  function disposeGraphics(targetStage, targetPicture) {
+    if (targetPicture && !disposedObjects.has(targetPicture)) {
+      disposedObjects.add(targetPicture);
+      try {
+        targetPicture.dispose?.();
+      } catch (error) {
+        console.warn("[alpine-drift] Could not release the old scene:", error);
       }
-      started = autoPlay;
+    }
+    if (targetStage && !disposedObjects.has(targetStage)) {
+      disposedObjects.add(targetStage);
+      try {
+        targetStage.dispose?.();
+      } catch (error) {
+        console.warn("[alpine-drift] Could not release the old renderer:", error);
+      }
+    }
+  }
+  function teardownBoot() {
+    if (stopSimLoop) {
+      const stop = stopSimLoop;
+      stopSimLoop = null;
+      try { stop(); } catch {}
+    }
+    while (boundListeners.length > 0) {
+      try { boundListeners.pop()(); } catch {}
+    }
+    if (removeEscGuard) {
+      const rmEsc = removeEscGuard;
+      removeEscGuard = null;
+      try { rmEsc(); } catch {}
+    }
+    if (ui) {
+      const currentUi = ui;
+      ui = null;
+      try { currentUi.dispose?.(); } catch {}
+    }
+    if (audio) {
+      const currentAudio = audio;
+      audio = null;
+      try { currentAudio.dispose?.(); } catch {}
+    }
+    if (sim) {
+      const currentSim = sim;
+      sim = null;
+      try { currentSim.dispose?.(); } catch {}
+    }
+    const currentStage = stage;
+    const currentPicture = picture;
+    stage = null;
+    picture = null;
+    if (currentStage || currentPicture) {
+      disposeGraphics(currentStage, currentPicture);
+    }
+    if (window.__fb && !window.__fb.ready) {
+      window.__fb.aborted = true;
+    }
+  }
+  bootGuard?.registerCleanup?.(teardownBoot);
+  if (bootGuard?.signal) {
+    bootGuard.signal.addEventListener("abort", teardownBoot, { once: true });
+  }
+
+  try {
+    let titleCamera = function(t) {
+      const sp = world.features.spawn;
+      const z = HALF_L - 70 - t * 5 % 220, a = 0.25 * Math.sin(t * 0.07);
+      eye.set(sp.x + 26 * Math.sin(t * 0.05), R - 46 + 8 * Math.sin(t * 0.09), z);
+      at.set(sp.x, R - 70, z - 160);
+      upv.set(Math.sin(a), Math.cos(a), 0);
+      m4.lookAt(eye, at, upv).setPosition(eye);
+      m4.toArray(titleView.matrixWorld);
+      titleView.originX = eye.x;
+    }, openingDive = function() {
+      const sp = world.features.spawn, h = sp.heading, fx2 = -Math.sin(h), fz = -Math.cos(h);
+      const back = 6, fwd = 3, down = 20;
+      sim.setFuel(1);
+      sim.teleport(sp.x - fx2 * back, sp.y, sp.z - fz * back, h, { air: true, flying: true, velocity: [fx2 * fwd, -down, fz * fwd] });
+    }, start = function() {
+      if (started || graphicsStatus !== "ready" || isBootCancelled()) return;
+      started = true;
       playTick = 0;
       blend = 1;
-      axisRoll.elapsed = 1;
-      lastEvents.length = 0;
-      ui.clearMoments();
-      game.state.score = 0;
-      if (game.state.session) game.state.session.rings = 0;
-      game.rings.reset();
-      picture.props.rings.reset();
-      picture.deform.reset?.(runSeed);
-      sim.resetToSpawn();
-      setPaused(false);
-      if (autoPlay) { ui.startTitle?.(); audio.setMuted(isMuted()); }
-      else ui.showTitle({ onStart: start });
+      window.dispatchEvent(new CustomEvent("fb:started"));
+      audio.unlock();
+      simAudio(isMuted());
+      sim.setControl(true);
       sim.setFuel(1);
-    },
-    activeRider: activeRiderId,
-    async setRider(id) {
-      const clean = String(id || "").trim();
-      if (!clean || graphicsStatus !== "ready") return picture.rider;
-      const request = ++riderSwapRequest;
-      const currentPicture = picture;
-      const next = await currentPicture.setRider(`/assets/fb/riders/${encodeURIComponent(clean)}/`);
-      if (request !== riderSwapRequest || graphicsStatus !== "ready" || currentPicture !== picture) return picture.rider;
-      activeRiderId = clean;
-      window.__fb.activeRider = clean;
-      picture.fx?.setStyle?.(clean, { burst: false });
-      try { localStorage.setItem("pm_rider", clean); } catch {}
-      window.dispatchEvent(new CustomEvent("pm-rider-changed", { detail: { id: clean } }));
-      return next;
-    },
-    events: lastEvents,
-    press: (code2, ms = 80) => sim.input.press(code2, ms),
-    down: (code2) => sim.input.down(code2),
-    up: (code2) => sim.input.up(code2),
-    look: look2,
-    state() {
-      const r = frame2.rider, f2 = (v) => +(+v || 0).toFixed(2);
-      const material = world.material(r.position[0], r.position[2]);
-      const surface = material.ice > 0.5 ? "ice" : material.grass > 0.42 ? "grass" : material.snow > 0.48 ? "snow" : material.rock > 0.55 ? "rock" : "sand";
-      return {
-        t: f2(frame2.time),
-        playTick, seed: runSeed, sceneId: runSceneId,
-        renderer: stage.renderer.backend?.isWebGPUBackend ? "webgpu" : "webgl2",
-        started,
-        paused: interfacePaused,
-        surface,
-        state: r.state,
-        grounded: r.grounded,
-        x: f2(r.position[0]),
-        y: f2(r.position[1]),
-        z: f2(r.position[2]),
-        xTotal: f2(r.xTotal),
-        lap: r.lap,
-        agl: f2(r.agl),
-        speed: f2(r.speed),
-        vy: f2(r.velocity[1]),
-        heading: f2(r.heading * 180 / Math.PI),
-        carve: f2(r.carve),
-        airTime: f2(r.airTime),
-        fuel: f2(frame2.jet.fuel),
-        thrust: f2(frame2.jet.thrust),
-        jet: frame2.jet.on,
-        score: game.state.score,
-        ringsPassed: game.state.session?.rings ?? 0,
-        combo: Math.max(1, game.state.combo?.count ?? 1),
-        totalRings: (world.features.rings || []).reduce((acc, ch) => acc + (Array.isArray(ch) ? ch.length : Array.isArray(ch?.rings) ? ch.rings.length : 0), 0),
-        activeBoneCount: r.present && picture.rider?.group.visible ? picture.rider.skeleton.bones.length : 0,
-        surfaceTrailPoints: picture.deform.boardStamps ?? 0,
-        respawns: sim.stats.respawns,
-        rescues: sim.stats.rescues,
-        simMs: f2(sim.stats.simMs),
-        ourMs: f2(sim.stats.ourMs)
-      };
+      if (query.has("drop")) openingDive();
+      picture.sky.snap?.();
+    }, mouseLook = function(f, dt) {
+      const r = f.rider;
+      look2.idle += dt;
+      const flying = !!f.jet?.flying, aiming = flying && (locked() || look2.idle < 1.6);
+      const free = flying && r.present && (locked() || query.has("strafe"));
+      let camHeading = r.heading;
+      if (r.present) {
+        m4.fromArray(f.view.matrixWorld).decompose(lp, lq, one3);
+        lv.set(0, 0, -1).applyQuaternion(lq);
+        const theirs = Math.hypot(lv.x, lv.z) > 1e-3 ? Math.atan2(-lv.x, -lv.z) : r.heading;
+        if (free) {
+          if (!look2.free) {
+            look2.free = true;
+            look2.abs = theirs + look2.sy;
+            look2.set = look2.yaw;
+          }
+          for (const ev of f.events) if (ev.type === "axis") look2.abs = -look2.abs;
+          look2.abs = wrapA(look2.abs + wrapA(look2.yaw - look2.set));
+          look2.yaw = look2.sy = look2.set = wrapA(look2.abs - theirs);
+          camHeading = look2.abs;
+        } else {
+          look2.free = false;
+          if (flying && aiming) {
+            let dh = r.heading - look2.lastHeading;
+            dh = wrapA(dh);
+            if (Math.abs(dh) < 0.5) {
+              look2.yaw -= dh;
+              look2.sy -= dh;
+            }
+          }
+          camHeading = theirs + look2.sy;
+        }
+      }
+      look2.lastHeading = r.heading;
+      const steer = free ? wrapA(camHeading - r.heading) : look2.sy;
+      sim.setAim(Math.max(-1.2, Math.min(1.3, look2.sp)), Math.max(-1, Math.min(1, steer * AIM_STEER)), aiming || free, camHeading, free);
+      if (!flying && r.agl < 3 && look2.pitch > 0.5) look2.pitch = 0.5;
+      if (look2.idle > 1.6 && r.speed > 3 && !free && !(flying && locked())) {
+        const k = Math.min(1, dt * 2.2);
+        look2.yaw -= look2.yaw * k;
+        look2.pitch -= look2.pitch * k;
+      }
+      const e = Math.min(1, dt * 18);
+      let dy = look2.yaw - look2.sy;
+      dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+      look2.sy += dy * e;
+      look2.sp += (look2.pitch - look2.sp) * e;
+      look2.sz += (look2.zoom - look2.sz) * Math.min(1, dt * 10);
+      if (!r.present || Math.abs(look2.sy) < 1e-4 && Math.abs(look2.sp) < 1e-4 && Math.abs(look2.sz - 1) < 1e-3) return;
+      m4.fromArray(f.view.matrixWorld).decompose(lp, lq, one3);
+      lpivot.set(r.position[0], r.position[1] + 1, r.position[2]);
+      lv.copy(lp).sub(lpivot);
+      lq2.setFromAxisAngle(Y_AXIS, look2.sy);
+      lv.applyQuaternion(lq2);
+      lq.premultiply(lq2);
+      lright.set(1, 0, 0).applyQuaternion(lq);
+      lright.y = 0;
+      if (lright.lengthSq() > 1e-6) {
+        lq2.setFromAxisAngle(lright.normalize(), look2.sp);
+        lv.applyQuaternion(lq2);
+        lq.premultiply(lq2);
+      }
+      lp.copy(lpivot).addScaledVector(lv, look2.sz);
+      m4.compose(lp, lq, one3.set(1, 1, 1)).toArray(f.view.matrixWorld);
+    };
+    // Decode scans while the terrain and the graphics device are being prepared.
+    const sceneScans = loadAlpineScans();
+    performance.mark("alpine:graphics-and-assets:start");
+    const [terrainData, initialStage] = await Promise.all([
+      loadTerrainData(),
+      createStage(canvas).then((createdStage) => {
+        if (isBootCancelled()) {
+          disposeGraphics(createdStage, null);
+          return null;
+        }
+        stage = createdStage;
+        return createdStage;
+      }),
+      sceneScans
+    ]);
+    if (isBootCancelled() || !initialStage) {
+      disposeGraphics(initialStage, null);
+      teardownBoot();
+      return;
     }
-  });
-  Object.defineProperty(window.__fb, "graphicsStatus", { get: () => graphicsStatus, configurable: true });
-  Object.defineProperties(window.__fb, { frame: { get: () => frame2, configurable: true }, frames: { get: () => frames, configurable: true } });
-  window.__fb.ready = true;
-  stage.onGraphicsLost((info) => void recoverGraphics(info));
-  if (stage.lost) void recoverGraphics({ api: stage.renderer.backend.isWebGPUBackend ? "WebGPU" : "WebGL2" });
-} catch (e) {
-  console.error("[play] failed to start", e);
-  window.__fb.error = String(e && e.stack || e);
-  uiRoot.appendChild(Object.assign(document.createElement("div"), {
-    textContent: "极雪御行加载失败。",
-    style: "position:absolute;left:0;right:0;bottom:22%;text-align:center;color:#f4f7ff;font:600 16px/1.4 ui-sans-serif,system-ui,sans-serif"
-  }));
+    stage = initialStage;
+    const world = createWorld(terrainData);
+    let storage = null;
+    try { storage = window.localStorage; } catch {}
+    const prefs = createPrefs(storage);
+    let runSeed = Number(query.get("seed") ?? 42), runSceneId = query.get("scene") || "alpine-ridge";
+    let started = query.has("notitle");
+    let activeRiderId = query.get("rider") || (() => { try { return storage?.getItem("pm_rider"); } catch { return null; } })() || "corvus-x";
+    const quality = query.has("q") ? Number(query.get("q")) : prefs.data.quality ?? 2;
+    const makePicture = (targetStage, quality, recovering = false) => createPicture(targetStage, world, {
+      quality,
+      maxPixelRatio: recovering ? 1 : undefined,
+      post: !query.has("nopost"),
+      fx: !query.has("nofx"),
+      rider: !query.has("norider"),
+      riderOpts: { base: `/assets/fb/riders/${encodeURIComponent(activeRiderId)}/` },
+      riderId: activeRiderId,
+      grass: !query.has("nograss"),
+      // Board ribbons are off by default. Use ?ribbon to show them.
+      fxDisable: query.has("ribbon") ? ["aura"] : ["aura", "ribbon"]
+    });
+    if (isBootCancelled()) {
+      teardownBoot();
+      return;
+    }
+    // The native scene has its own rider, terrain and textures. Prepare it
+    // while the legacy simulation finishes loading its collision geometry.
+    const [initialSim, initialPicture] = await Promise.all([
+      createSim({ world }).then((createdSim) => {
+        if (isBootCancelled()) {
+          createdSim?.dispose?.();
+          return null;
+        }
+        sim = createdSim;
+        createdSim.setControl(false, { freeze: true });
+        performance.mark("alpine:simulation:ready");
+        return createdSim;
+      }),
+      makePicture(stage, quality).then(async (createdPicture) => {
+        if (isBootCancelled()) {
+          disposeGraphics(null, createdPicture);
+          return null;
+        }
+        picture = createdPicture;
+        performance.mark("alpine:scene-assets:ready");
+        if (stage?.renderer?.backend?.isWebGPUBackend && !query.has("nowarm")) {
+          performance.mark("alpine:scene-pipelines:start");
+          await createdPicture.preparePipelines();
+          performance.mark("alpine:scene-pipelines:end");
+          if (isBootCancelled()) {
+            disposeGraphics(null, createdPicture);
+            return null;
+          }
+        }
+        return createdPicture;
+      })
+    ]);
+    if (isBootCancelled() || !initialSim || !initialPicture || !stage) {
+      if (initialPicture && initialPicture !== picture) disposeGraphics(null, initialPicture);
+      if (initialSim && initialSim !== sim) initialSim.dispose?.();
+      teardownBoot();
+      return;
+    }
+    sim = initialSim;
+    picture = initialPicture;
+    removeEscGuard = installEscapeGuard(window);
+    audio = createAudio();
+    const game = createGame({ world, sim });
+    ui = initUI({ root: uiRoot, game, sim, prefs, host });
+    uiRoot.style.zIndex = "20001";
+    if (!started) ui.showTitle({ loading: true, onStart: () => start() });
+    function restoreSceneProps(view) {
+      if (query.has("solid")) {
+        sim.tuning.solids = true;
+        sim.setSolids(view.props.colliders);
+      }
+      if (query.has("beams")) view.props.beacons.setBeams?.(true);
+      game.state.beacons.forEach((lit, i) => lit && view.props.beacons.setLit(i, true, true));
+    }
+    restoreSceneProps(picture);
+    if (stage.lost) throw new Error("Graphics device lost before the first frame");
+    const ringAt = (e) => world.features.rings?.[e.chain]?.[e.index] ?? world.features.rings?.[e.chain]?.rings?.[e.index];
+    game.on("ring", (e) => {
+      picture.props.rings.setCollected(e.chain, e.index, true);
+      audio.event("ring", e);
+      const r = ringAt(e);
+      if (r) picture.fx?.emit("ring", { position: [r.x, r.y, r.z], radius: r.radius, colour: e.colour });
+    });
+    game.on("next", (e) => {
+      if (e.prevChain >= 0) picture.props.rings.setNext(e.prevChain, -1);
+      if (e.chain >= 0) {
+        picture.props.rings.setNext(e.chain, e.index);
+        picture.props.rings.pulse(e.chain, e.index, 0.6);
+      }
+    });
+    game.on("chain", (e) => audio.event("chain", e));
+    game.on("ringsReset", (e) => picture.props.rings.reset(e.chain));
+    game.on("beacon", (e) => {
+      picture.props.beacons.setLit(e.index, true);
+      audio.event("beacon", e);
+      const b = world.features.beacons[e.index];
+      if (b) picture.fx?.emit("beacon", { position: [b.x, b.y ?? world.height(b.x, b.z), b.z] });
+    });
+    game.on("allBeacons", (e) => {
+      audio.event("allBeacons", e);
+      picture.fx?.emit("wake", {});
+      picture.sky.setWake?.(1);
+    });
+    game.on("record", (e) => {
+      audio.event("record", e);
+      picture.fx?.emit("record", {});
+    });
+    game.on("bonus", (e) => audio.event("callout", e));
+    game.on("drop", (e) => audio.event("drop", e));
+    const simAudio = () => {};
+    const isMuted = () => !!ui.muted || host.muted;
+    const applyMute = () => {
+      audio.setMuted(isMuted());
+      simAudio(isMuted());
+    };
+    ui.on("mute", applyMute);
+    host.onMute(applyMute);
+    const autores = createAutoRes({ apply: (scale3) => picture.setScale(scale3), enabled: !query.has("noautores") });
+    window.__fb.autores = autores;
+    ui.on("quality", (q) => {
+      picture.setQuality(q.level);
+      autores.reset();
+    });
+    audio.setMuted(isMuted());
+    let interfacePaused = false;
+    const applyPause = () => audio.setPaused(document.hidden || host.paused || interfacePaused || graphicsStatus !== "ready");
+    const applyControl = () => sim.setControl(started && !interfacePaused && !host.paused && graphicsStatus === "ready", { freeze: true });
+    const setPaused = (paused) => {
+      interfacePaused = paused;
+      sim.setJetHold(false);
+      applyControl();
+      if (paused) document.exitPointerLock?.();
+      applyPause();
+    };
+    addManagedListener(document, "visibilitychange", applyPause);
+    addManagedListener(window, "pagehide", () => game.save());
+    const titleView = { matrixWorld: new Float32Array(16), fov: 62, originX: 0 };
+    const m4 = new Matrix4(), eye = new Vector3(), at = new Vector3(), upv = new Vector3();
+    const qa = new Quaternion(), qb = new Quaternion(), pa = new Vector3(), pb = new Vector3(), one3 = new Vector3(1, 1, 1);
+    let blend = started ? 1 : 0;
+    const titleFrame = { time: 0, dt: 0, view: titleView, events: [], rider: { present: false, position: [0, 0, 0], velocity: [0, 0, 0], speed: 0, forward: [0, 0, -1], up: [0, 1, 0], grounded: false, airTime: 0, carve: 0, state: "idle" }, jet: { on: false, thrust: 0, fuel: 1, pitch: 0, bank: 0 } };
+    if (started) {
+      sim.setControl(true);
+      if (query.has("drop")) openingDive();
+      addManagedListener(window, "keydown", () => {
+        audio.unlock();
+        simAudio(isMuted());
+      }, { once: true });
+    }
+    host.onPause((p) => {
+      applyPause();
+      if (!started) return;
+      applyControl();
+      if (p) {
+        try {
+          document.exitPointerLock?.();
+        } catch {
+        }
+      }
+    });
+    const ZOOM_NEAR = 0.55, ZOOM_FAR = 2.2;
+    const look2 = { yaw: 0, pitch: 0, sy: 0, sp: 0, zoom: ZOOM_FAR, sz: ZOOM_FAR, idle: 9, sens: 26e-4, free: false, abs: 0, set: 0 };
+    const lq = new Quaternion(), lq2 = new Quaternion(), lv = new Vector3(), lp = new Vector3(), lright = new Vector3(), lpivot = new Vector3();
+    const Y_AXIS = new Vector3(0, 1, 0);
+    const locked = () => !!document.pointerLockElement;
+    addManagedListener(window, "mousedown", (ev) => {
+      if (!started || graphicsStatus !== "ready" || ui.titleVisible || locked() || ev.button !== 0) return;
+      if (ev.target?.closest?.("button, a, input, [role=button]")) return;
+      try {
+        const p = document.documentElement.requestPointerLock?.();
+        p?.catch?.(() => {
+        });
+      } catch {
+      }
+    }, true);
+    addManagedListener(window, "mousemove", (ev) => {
+      if (!started || !(locked() || ev.buttons)) return;
+      look2.yaw -= ev.movementX * look2.sens;
+      look2.pitch = Math.max(-1.05, Math.min(frame2?.rider?.agl > 3 ? 1.3 : 0.5, look2.pitch - ev.movementY * look2.sens));
+      look2.yaw = Math.atan2(Math.sin(look2.yaw), Math.cos(look2.yaw));
+      look2.idle = 0;
+    }, true);
+    addManagedListener(window, "wheel", (ev) => {
+      if (started && !ui.titleVisible) {
+        look2.zoom = Math.max(ZOOM_NEAR, Math.min(ZOOM_FAR, look2.zoom * Math.exp(ev.deltaY * 12e-4)));
+      }
+    }, { passive: true, capture: true });
+    addManagedListener(window, "keydown", (ev) => {
+      if (ev.code === "KeyC" && !ev.repeat) {
+        look2.yaw = 0;
+        look2.pitch = 0;
+        look2.zoom = ZOOM_FAR;
+        look2.idle = 9;
+      }
+    }, true);
+    const AIM_STEER = Number(query.get("aimsteer") ?? -1.8);
+    look2.lastHeading = 0;
+    const wrapA = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+    const hud = query.has("hud") ? uiRoot.appendChild(Object.assign(document.createElement("pre"), { style: "position:absolute;left:12px;bottom:120px;margin:0;font:600 13px/1.3 ui-monospace,Menlo,monospace;color:#fff;text-shadow:0 1px 3px #000" })) : null;
+    const yawState = { yaw: 0 };
+    const axisRoll = { elapsed: 1, direction: 1 };
+    let frame2 = sim.frame, frames = 0, playTick = 0, time2 = 0;
+    const lastEvents = [];
+    let attemptedGraphicsRecovery = false;
+    function setGraphicsStatus(status) {
+      graphicsStatus = status;
+      applyControl();
+      applyPause();
+      window.dispatchEvent(new CustomEvent("fb:graphics-status", { detail: status }));
+    }
+    async function recoverGraphics(info) {
+      if (graphicsStatus !== "ready" || isBootCancelled()) return;
+      sim.setJetHold(false);
+      document.exitPointerLock?.();
+      if (attemptedGraphicsRecovery) {
+        setGraphicsStatus("unavailable");
+        disposeGraphics(stage, picture);
+        return;
+      }
+      attemptedGraphicsRecovery = true;
+      setGraphicsStatus("recovering");
+      console.warn(`[alpine-drift] ${info.api} device lost. Restoring the scene with WebGL2.`);
+      const nextCanvas = canvas.cloneNode(false);
+      canvas.replaceWith(nextCanvas);
+      canvas = nextCanvas;
+      let nextStage, nextPicture;
+      try {
+        disposeGraphics(stage, picture);
+        // Keep physics frozen and let the recovery panel paint before rebuilding GPU resources.
+        await new Promise(requestAnimationFrame);
+        if (isBootCancelled()) {
+          teardownBoot();
+          return;
+        }
+        nextStage = await createStage(canvas, { forceWebGL: true });
+        if (isBootCancelled()) {
+          disposeGraphics(nextStage, null);
+          teardownBoot();
+          return;
+        }
+        nextPicture = await makePicture(nextStage, ui.quality ?? quality, true);
+        if (isBootCancelled()) {
+          disposeGraphics(nextStage, nextPicture);
+          teardownBoot();
+          return;
+        }
+        restoreSceneProps(nextPicture);
+        const current = started ? frame2 : titleFrame;
+        nextPicture.update({ ...current, dt: 0, events: [] });
+        nextStage.render(current.view);
+        await new Promise(requestAnimationFrame);
+        if (isBootCancelled()) {
+          disposeGraphics(nextStage, nextPicture);
+          teardownBoot();
+          return;
+        }
+        if (nextStage.lost) throw new Error("WebGL2 context was lost during recovery");
+        stage = nextStage;
+        picture = nextPicture;
+        Object.assign(window.__fb, { stage, picture });
+        stage.onGraphicsLost((details) => void recoverGraphics(details));
+        autores.reset();
+        setGraphicsStatus("ready");
+      } catch (error) {
+        if (isBootCancelled()) {
+          disposeGraphics(nextStage, nextPicture);
+          teardownBoot();
+          return;
+        }
+        setGraphicsStatus("unavailable");
+        console.warn("[alpine-drift] Could not restore graphics:", error);
+        disposeGraphics(nextStage, nextPicture);
+      }
+    }
+    if (isBootCancelled()) {
+      teardownBoot();
+      return;
+    }
+    titleCamera(0);
+    picture.update(titleFrame);
+    performance.mark("alpine:pipelines:start");
+    if (stage.renderer.backend?.isWebGPUBackend && !query.has("nowarm")) picture.warm(titleView);
+    performance.mark("alpine:pipelines:end");
+    if (isBootCancelled()) {
+      teardownBoot();
+      return;
+    }
+    try {
+      audio.prepare();
+    } catch (e) {
+      console.warn("[frostburn] audio prepare", e);
+    }
+    if (isBootCancelled()) {
+      teardownBoot();
+      return;
+    }
+    ui.setLoading(1);
+    host.ready();
+    stopSimLoop = sim.loop((dt) => {
+      if (isBootCancelled()) {
+        teardownBoot();
+        return;
+      }
+      if (graphicsStatus !== "ready" || stage.lost || (started && (host.paused || interfacePaused))) return;
+      autores.tick(performance.now());
+      frame2 = sim.update(dt);
+      time2 += dt;
+      for (const e of frame2.events) {
+        if (e.type === "trick") e.name = snowName(e.name);
+        lastEvents.push(e);
+        if (lastEvents.length > 80) lastEvents.shift();
+      }
+      if (!started) {
+        titleFrame.time = time2;
+        titleFrame.dt = dt;
+        titleCamera(time2);
+        picture.update(titleFrame);
+        stage.render(titleView);
+        ui.update(titleFrame);
+        frames++;
+        return;
+      }
+      playTick++;
+      game.update(frame2);
+      const r = frame2.rider;
+      if (r.present) {
+        const x = wrapX(r.position[0]), z = r.position[2];
+        audio.update(frame2, { surface: world.material(x, z), altitude: r.position[1] - world.height(x, z), nearestRingDist: game.state.rings?.nextRing?.dist });
+      }
+      if (blend < 1) {
+        blend = Math.min(1, blend + dt / 0.6);
+        const k = blend * blend * (3 - 2 * blend);
+        m4.fromArray(titleView.matrixWorld).decompose(pa, qa, one3);
+        m4.fromArray(frame2.view.matrixWorld).decompose(pb, qb, one3);
+        pa.x = frame2.view.originX + (pa.x - titleView.originX);
+        m4.compose(pa.lerp(pb, k), qa.slerp(qb, k), one3.set(1, 1, 1)).toArray(frame2.view.matrixWorld);
+      }
+      mouseLook(frame2, dt);
+      if (frame2.events.some((event) => event.type === "axis")) {
+        axisRoll.elapsed = 0;
+        axisRoll.direction = look2.sy < 0 ? -1 : 1;
+      }
+      if (axisRoll.elapsed < 1) {
+        const progress = axisRoll.elapsed;
+        const eased = progress * progress * (3 - 2 * progress);
+        rollRig(frame2, axisRoll.direction * Math.PI * (1 - eased));
+        axisRoll.elapsed += dt;
+      }
+      picture.update(frame2, yawState);
+      stage.render(frame2.view);
+      ui.update(frame2);
+      frames++;
+      if (hud && frames % 6 === 0) {
+        hud.textContent = `${r.state} ${r.speed.toFixed(1)} m/s vy ${r.velocity[1].toFixed(1)} x ${r.position[0].toFixed(0)} y ${r.position[1].toFixed(1)} z ${r.position[2].toFixed(0)} agl ${r.agl?.toFixed(1)} fuel ${frame2.jet.fuel.toFixed(2)} sim ${sim.stats.simMs?.toFixed(2)} ours ${sim.stats.ourMs?.toFixed(2)}`;
+      }
+    });
+    let riderSwapRequest = 0;
+    Object.assign(window.__fb, {
+      sim,
+      stage,
+      world,
+      THREE: three_webgpu_exports,
+      picture,
+      game,
+      ui,
+      audio,
+      start,
+      setPaused,
+      resetRun(seed = runSeed, autoPlay = true, sceneId = runSceneId) {
+        if (graphicsStatus !== "ready" || isBootCancelled()) return;
+        runSeed = seed;
+        runSceneId = sceneId;
+        sim.setJetHold(false);
+        for (const code2 of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "KeyW", "KeyA", "KeyS", "KeyD", "Space", "ShiftLeft", "ShiftRight"]) {
+          sim.input.up(code2);
+        }
+        started = autoPlay;
+        playTick = 0;
+        blend = 1;
+        axisRoll.elapsed = 1;
+        lastEvents.length = 0;
+        ui.clearMoments();
+        game.state.score = 0;
+        if (game.state.session) game.state.session.rings = 0;
+        game.rings.reset();
+        picture.props.rings.reset();
+        picture.deform.reset?.(runSeed);
+        sim.resetToSpawn();
+        setPaused(false);
+        if (autoPlay) { ui.startTitle?.(); audio.setMuted(isMuted()); }
+        else ui.showTitle({ onStart: start });
+        sim.setFuel(1);
+      },
+      activeRider: activeRiderId,
+      async setRider(id) {
+        const clean = String(id || "").trim();
+        if (!clean || graphicsStatus !== "ready" || isBootCancelled()) return picture?.rider;
+        const request = ++riderSwapRequest;
+        const currentPicture = picture;
+        const next = await currentPicture.setRider(`/assets/fb/riders/${encodeURIComponent(clean)}/`);
+        if (request !== riderSwapRequest || graphicsStatus !== "ready" || currentPicture !== picture || isBootCancelled()) return picture?.rider;
+        activeRiderId = clean;
+        window.__fb.activeRider = clean;
+        picture.fx?.setStyle?.(clean, { burst: false });
+        try { localStorage.setItem("pm_rider", clean); } catch {}
+        window.dispatchEvent(new CustomEvent("pm-rider-changed", { detail: { id: clean } }));
+        return next;
+      },
+      events: lastEvents,
+      press: (code2, ms = 80) => sim.input.press(code2, ms),
+      down: (code2) => sim.input.down(code2),
+      up: (code2) => sim.input.up(code2),
+      look: look2,
+      state() {
+        const r = frame2.rider, f2 = (v) => +(+v || 0).toFixed(2);
+        const material = world.material(r.position[0], r.position[2]);
+        const surface = material.ice > 0.5 ? "ice" : material.grass > 0.42 ? "grass" : material.snow > 0.48 ? "snow" : material.rock > 0.55 ? "rock" : "sand";
+        return {
+          t: f2(frame2.time),
+          playTick, seed: runSeed, sceneId: runSceneId,
+          renderer: stage.renderer.backend?.isWebGPUBackend ? "webgpu" : "webgl2",
+          started,
+          paused: interfacePaused,
+          surface,
+          state: r.state,
+          grounded: r.grounded,
+          x: f2(r.position[0]),
+          y: f2(r.position[1]),
+          z: f2(r.position[2]),
+          xTotal: f2(r.xTotal),
+          lap: r.lap,
+          agl: f2(r.agl),
+          speed: f2(r.speed),
+          vy: f2(r.velocity[1]),
+          heading: f2(r.heading * 180 / Math.PI),
+          carve: f2(r.carve),
+          airTime: f2(r.airTime),
+          fuel: f2(frame2.jet.fuel),
+          thrust: f2(frame2.jet.thrust),
+          jet: frame2.jet.on,
+          score: game.state.score,
+          ringsPassed: game.state.session?.rings ?? 0,
+          combo: Math.max(1, game.state.combo?.count ?? 1),
+          totalRings: (world.features.rings || []).reduce((acc, ch) => acc + (Array.isArray(ch) ? ch.length : Array.isArray(ch?.rings) ? ch.rings.length : 0), 0),
+          activeBoneCount: r.present && picture.rider?.group.visible ? picture.rider.skeleton.bones.length : 0,
+          surfaceTrailPoints: picture.deform.boardStamps ?? 0,
+          respawns: sim.stats.respawns,
+          rescues: sim.stats.rescues,
+          simMs: f2(sim.stats.simMs),
+          ourMs: f2(sim.stats.ourMs)
+        };
+      }
+    });
+    Object.defineProperty(window.__fb, "graphicsStatus", { get: () => graphicsStatus, configurable: true });
+    Object.defineProperties(window.__fb, { frame: { get: () => frame2, configurable: true }, frames: { get: () => frames, configurable: true } });
+    if (isBootCancelled()) {
+      teardownBoot();
+      return;
+    }
+    window.__fb.ready = true;
+    stage.onGraphicsLost((info) => void recoverGraphics(info));
+    if (stage.lost) void recoverGraphics({ api: stage.renderer.backend.isWebGPUBackend ? "WebGPU" : "WebGL2" });
+  } catch (e) {
+    if (isBootCancelled()) {
+      teardownBoot();
+      return;
+    }
+    console.error("[play] failed to start", e);
+    if (window.__fb) window.__fb.error = String(e && e.stack || e);
+    uiRoot?.appendChild?.(Object.assign(document.createElement("div"), {
+      textContent: "极雪御行加载失败。",
+      style: "position:absolute;left:0;right:0;bottom:22%;text-align:center;color:#f4f7ff;font:600 16px/1.4 ui-sans-serif,system-ui,sans-serif"
+    }));
+  }
 }
+await runAlpinePlayBoot();
 /*! Bundled license information:
 
 three/build/three.core.js:

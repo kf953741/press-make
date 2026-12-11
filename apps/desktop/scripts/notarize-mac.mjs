@@ -67,6 +67,32 @@ function runRedactedCommand(command, args, opts = {}) {
   });
 }
 
+export const MAC_SKIP_NOTARIZE_ENV = "PRESSMAKE_MAC_SKIP_NOTARIZE";
+
+export function isTruthyEnvFlag(value) {
+  const normalized = String(value ?? "").trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+export function resolveMacNotarizationConfig(env = process.env) {
+  const keychainProfile = env.APPLE_NOTARY_KEYCHAIN_PROFILE?.trim() || "";
+  const appleId = env.APPLE_ID?.trim() || "";
+  const password = env.APPLE_APP_SPECIFIC_PASSWORD?.trim() || "";
+  const teamId = env.APPLE_TEAM_ID?.trim() || "";
+  const hasCredentials = Boolean(keychainProfile || (appleId && password && teamId));
+  const skipNotarize = isTruthyEnvFlag(env[MAC_SKIP_NOTARIZE_ENV]);
+  const shouldNotarize = hasCredentials && !skipNotarize;
+  return {
+    keychainProfile,
+    appleId,
+    password,
+    teamId,
+    hasCredentials,
+    skipNotarize,
+    shouldNotarize,
+  };
+}
+
 /**
  * Single authoritative env-gated macOS notarization hook for `electron-builder` (`afterSign`).
  * (`mac.notarize: false` is set in `electron-builder.yml` so electron-builder never runs a duplicate pass.)
@@ -75,6 +101,8 @@ function runRedactedCommand(command, args, opts = {}) {
  *   - `APPLE_NOTARY_KEYCHAIN_PROFILE` (stored via `xcrun notarytool store-credentials`)
  * Fallback credential path (for CI environments without pre-stored Keychain profile):
  *   - `APPLE_ID` + `APPLE_APP_SPECIFIC_PASSWORD` + `APPLE_TEAM_ID` (strictly redacted on failure; never exposed in Error.cmd/Error.message)
+ * Explicit local opt-out (keeps Developer ID deep verification intact while skipping Apple notarization):
+ *   - `PRESSMAKE_MAC_SKIP_NOTARIZE=1`
  */
 export default async function notarizeMacApp(context) {
   if (context.electronPlatformName !== "darwin") return;
@@ -89,12 +117,24 @@ export default async function notarizeMacApp(context) {
   await verifyMacApp(appPath, process.env.PRESSMAKE_MAC_EXPECTED_TEAM);
   console.log("[macOS signing] Verified Developer ID signature and designated requirement");
 
-  const keychainProfile = process.env.APPLE_NOTARY_KEYCHAIN_PROFILE?.trim();
-  const appleId = process.env.APPLE_ID?.trim();
-  const password = process.env.APPLE_APP_SPECIFIC_PASSWORD?.trim();
-  const teamId = process.env.APPLE_TEAM_ID?.trim();
+  const {
+    keychainProfile,
+    appleId,
+    password,
+    teamId,
+    hasCredentials,
+    skipNotarize,
+    shouldNotarize,
+  } = resolveMacNotarizationConfig(process.env);
 
-  if (!keychainProfile && (!appleId || !password || !teamId)) {
+  if (skipNotarize) {
+    console.log(
+      `[notarize] Skipping macOS notarization (${MAC_SKIP_NOTARIZE_ENV}=1)`,
+    );
+    return;
+  }
+
+  if (!hasCredentials || !shouldNotarize) {
     console.log(
       "[notarize] Skipping macOS notarization (APPLE_NOTARY_KEYCHAIN_PROFILE or APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID not set)",
     );
