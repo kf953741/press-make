@@ -591,7 +591,7 @@ const OPTIONAL_EDIT_SKILL_DOMAIN_PATTERNS: Readonly<Record<string, RegExp>> = {
   "sprite-2d-pipeline":
     /\b(?:sprite|spritesheet|tileset|tilemap|pixel|texture|image|png|background|backdrop|icon|portrait|poster|art|normal[- ]?map|pbr|light2d|frame|animation|anim|asset|manifest)\b|精灵|贴图|像素|图片|图像|背景|图标|海报|美术|动画|素材/i,
   "game-ui-frontend":
-    /\b(?:ui|hud|menu|title|button|cta|overlay|modal|dialog|panel|layout|mobile|portrait|landscape|touch|gesture|thumb|joystick|d-?pad|control|controls|nine[- ]?slice|9-?slice|skin|font|text|label|score\s*(?:bar|board|display)|health\s*bar|hp\s*bar|viewport|safe[- ]?area|responsive|css|dom)\b|界面|按钮|菜单|标题|触控|手势|摇杆|手机|竖屏|横屏|血条|布局|弹窗|面板|字体|控件|皮肤/i,
+    /\b(?:ui|hud|menu|title|button|cta|overlay|modal|dialog|panel|card|cards|upgrade|shop|reward|badge|relic|blessing|plaque|layout|mobile|portrait|landscape|touch|gesture|thumb|joystick|d-?pad|control|controls|nine[- ]?slice|9-?slice|skin|font|text|label|score\s*(?:bar|board|display)|health\s*bar|hp\s*bar|viewport|safe[- ]?area|responsive|css|dom)\b|界面|按钮|菜单|标题|触控|手势|摇杆|手机|竖屏|横屏|血条|布局|弹窗|面板|卡牌|强化|商店|奖励|徽章|结算|对话框|字体|控件|皮肤/i,
   "visual-juice-vfx":
     /\b(?:vfx|fx|particle|particles|juice|shake|camera\s*shake|hit[- ]?stop|flash|trail|ribbon|slash|spark|explosion|smoke|bloom|glow|shader|post[- ]?process|audio|sfx|bgm|sound|music|feedback|feel|impact|squash|stretch|dust|ripple|caustic|water|flame|fire|laser|beam)\b|特效|粒子|打击感|震屏|顿帧|闪白|拖尾|刀光|火花|爆炸|烟雾|光效|后处理|音效|音乐|配乐|手感|反馈|水花|火焰/i,
   "game-playtest-qa":

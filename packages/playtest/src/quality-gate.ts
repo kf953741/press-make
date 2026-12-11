@@ -1041,6 +1041,10 @@ export function assessVisualCraft(
     blockingIssues.push(...issues.map(issue => vp.id + ": " + issue));
   }
   if (!viewportEvidence.length) blockingIssues.push("No required visual assessment viewports");
+  const uiCraftReport = assessUiCraftEvidence(profile, quality.artifactDigestHex, runs);
+  if (uiCraftReport?.findings.some((f) => f.code === "IN_GAME_SAAS_CARD_SLOP")) {
+    subscores.artCohesion = Math.max(0, subscores.artCohesion - 20);
+  }
   const score0to100 = viewportEvidence.length
     ? Math.round(Object.values(subscores).reduce((total, value) => total + value, 0) / Object.keys(subscores).length)
     : 0;
@@ -1048,8 +1052,6 @@ export function assessVisualCraft(
   const sceneAuditSummary = detectedSceneAudits.length > 0
     ? summarizeSceneAudits(detectedSceneAudits, lookPreset, policy, cameraContext)
     : undefined;
-
-  const uiCraftReport = assessUiCraftEvidence(profile, quality.artifactDigestHex, runs);
 
   let verdict: VisualAssessment["verdict"] = blockingIssues.length
     ? "rejected"

@@ -22,6 +22,7 @@ List visible assets in `directorSpec.assetPlan` (`id`, `role`, `kind`, `targetPa
 
 ## 4. Three-shot framing & 0-token real-time refinement
 - Stage `opening` → `core_action` → `climax_result` shots in 16:9 desktop & 9:16 portrait HUD safe frames without clipping; light title over live scene, player-controlled gameplay.
+- **Dual-Track In-Game UI**: Restrict minimal dark glass to frameless top numeric HUDs; build upgrade/blessing/shop/settlement cards & skill icons with world-material 9-slice frames (`generate_ui_skin`) and painted badge art (never Web SaaS rounded dark cards + wireframe SVGs).
 - Declare `editableProps`, `tuningKeys`, `declaredParameters` (`applyPolicy: "live" | "next_restart"`), `assetSlotId` (matching `slots[].slotId`), and `RuntimeReplayBookmark`s (`initial`, `core_action`, `error_recovery`, `success`) for 0-token live tuning in small versioned modules.
 - Wire every `src/config.json` slider live (`feel`, `difficulty`, `presentation`, `accessibility`); only creator-approved protections go in `lockedRules`.
 

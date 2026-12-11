@@ -72,8 +72,9 @@ Wire `createStageDirectEditBridge` (`getObjects: () => game.getProjectionObjects
 ## 4. Assets, Batching, Clean Cover & Verification
 - `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`, `assetProfile: "animated-humanoid"|"articulated-vehicle"`; T-pose humanoids: `rig: true` + `animationPresets|animationActions|animationPrompts`, <=5 clips) → `resume_media` → `process_3d_actor` (`stylePreset`).
 - Batch props via `mergeStaticProps` (`/scene-dressing`); use `shellOptions.lightingPreset` instead of a 2nd rig. `createOriginalThreeGame` handles `pressmake:capture-clean-cover` & `audioTelemetry`.
-- **3D Audio**: `pressmake_audio` + `resume_media` → `assets/audio/`, wire `createThreeAudioBridge` + telemetry (`references/combat-and-telemetry.md`, `references/racing-audio.md`).
-- **GPU VFX**: `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` (`/vfx-presets`), custom `.vfx.json` via `create_vfx_recipe` + `vfx.registerRecipe` (`references/custom-vfx-authoring.md`), `vfx.update(ctx.tick / 60)`, `vfx.reset()` in `onReset`.
+- **3D Audio**: `pressmake_audio` + `resume_media` → `assets/audio/`, wire `createThreeAudioBridge` + telemetry (`combat-and-telemetry`, `racing-audio`).
+- **GPU VFX**: `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` (`/vfx-presets`), `.vfx.json` via `create_vfx_recipe` + `vfx.registerRecipe` (`custom-vfx-authoring`), `vfx.update(ctx.tick / 60)`, `vfx.reset()`.
+- **Diegetic In-Game UI**: Keep upgrade/shop/settlement cards & badges native to the 3D world via `pressmake_asset` (`generate_ui_skin` / `generate_image`) + `mountUiSkinBundle` / `mountDiegeticCardSurface`; never ship dark rounded SaaS cards + monochrome wireframe SVGs.
 
 ```ts
 import { ContactBus, type ArcadeCarState } from "@pressmake/three-runtime";

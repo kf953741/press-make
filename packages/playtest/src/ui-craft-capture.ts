@@ -42,6 +42,7 @@ interface CraftDom {
   readonly probeDetected: boolean;
   readonly textSamples: NonNullable<UiCraftViewportInput["textSamples"]>;
   readonly primaryControls: NonNullable<UiCraftViewportInput["primaryControls"]>;
+  readonly cardSurfaces?: NonNullable<UiCraftViewportInput["cardSurfaces"]>;
   readonly opaqueOverlays: readonly UiCraftOverlaySurface[];
   readonly cssSize: readonly [number, number];
 }
@@ -569,7 +570,13 @@ export async function collectUiCraftFrames(options: {
   const readDom = async () => await evaluate(IN_PAGE_COLLECT_UI_CRAFT_FN) as CraftDom | undefined;
   const domInput = (dom: CraftDom | undefined, shot: CapturedUiCraftFrame, phase: string): UiCraftViewportInput => ({
     viewportId: viewport, phase, tick: shot.tick, screenshotSha256Hex: shot.sha256Hex,
-    ...(dom?.probeDetected ? { textSamples: dom.textSamples, primaryControls: measurePrimaryControlPaint(dom.primaryControls, shot.png, dom.cssSize) } : {}),
+    ...(dom?.probeDetected
+      ? {
+          textSamples: dom.textSamples,
+          primaryControls: measurePrimaryControlPaint(dom.primaryControls, shot.png, dom.cssSize),
+          ...(dom.cardSurfaces?.length ? { cardSurfaces: dom.cardSurfaces } : {}),
+        }
+      : {}),
   });
   const config = profile.fighterUiEvidence;
   const rigRequired = profile.engineId === "three-3d";

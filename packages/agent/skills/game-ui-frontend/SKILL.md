@@ -5,23 +5,21 @@ description: Universal high-craft Game UI, 2-asset 9-slice art skinning, offline
 
 # Universal High-Craft Game UI & Mobile-Native Controls
 
-## 1. Visual Direction First (Zero-Image Offline Baseline)
-Before writing UI DOM or calling image generation, define one short **Screen-Level Visual Direction Brief**: mood, 3–5 color roles (`surface`, `ink`, `accent`, `focus`, `danger`), one shape motif (`chamfer`, `ink-seal`, `tactical-bracket`, `rounded-craft`, or `editorial`), two deliberate system font roles with tabular numerals (`font-variant-numeric: tabular-nums`), light direction, and primary negative space.
-- **Start with the world**: Lead with a live playable opening shot, clear Start CTA (`data-pressmake-start="true"`, `data-pm-control="start"`), 1 short objective line, and open negative space around focal actors (keep title overlays <= 35% coverage over key fighters/heroes).
-- **Legible mobile type**: Use `16–18px` for primary phone labels, `>= 44×44` CSS px hitboxes (`48×48` preferred), `>= 8px` adjacent gaps, and `max(env(safe-area-inset-<edge>, 0px), var(--pm-safe-area-inset-<edge>, 0px))` + `>= 8px` gutter on all four edges with `viewport-fit=cover`.
-- **Use `@pressmake/game-sdk` UI Surface**: Use `mountUniversalUiSurface` for standalone DOM or pass `createUniversalUiSurfaceAdapter` as the Three original game's `uiSurface`. Reuse `createVisualDirection`, the seeded `createProceduralSurfaceTexture` cache, `mountNineSliceSkinLayer`, `createVitalityBarController` (120ms hold and 300ms ease-out), and `createFirstActionHint`.
-- **Banned programmer UI defaults**:
-  - NEVER ship repeated dark black-glass cards (`rgba(0,0,0,0.7)` blur boxes), nested boxes-inside-boxes, or identical generic blue web pills (`#2563eb` / `#3b82f6`).
-  - NEVER put Unicode emojis (`⚔️`, `🛡️`, `🔥`, `⚡`, `🔊`) inside gameplay buttons or HUD badges — always use crisp original inline SVG `<path>` icons.
-  - NEVER hardcode raw pixel offsets that overflow `390×844` portrait or `844×390` landscape, and never hijack native scrolling on menus.
+## 1. Dual-Track UI Constitution & Visual Direction First
+Separate the two UI tracks and define one short **Visual Direction Brief** (mood, color roles `surface`/`ink`/`accent`/`focus`/`danger`, shape motif `chamfer`/`ink-seal`/`tactical-bracket`/`rounded-craft`/`editorial`, system fonts with `tabular-nums`, negative space):
+- **Track A (Desktop Shell & Ultra-Restrained Top HUD only)**: Minimal dark glassmorphism (Apple Craft) is strictly limited to PressMake's desktop shell and frameless numeric top HUD readouts (score, wave, timer).
+- **Track B (100% Diegetic In-Game UI)**: Every in-game **choice/upgrade/blessing card, skill icon/bar, equipment/shop panel, chapter card, victory/defeat settlement plaque, and dialog box** MUST match the game's world art direction and physical material language (forged metal, carved stone, ceramic, woodcraft, pixel bevels, cyber hardware).
+- **Zero-Tolerance AI SaaS Card Blacklist (INSTANT REJECT)**:
+  - NEVER ship Web SaaS admin/pricing cards in-game: dark slate/navy solid or frosted-glass rounded boxes (`border-radius: 12–20px` + `1px solid rgba(255,255,255,0.1x)` / `rgba(0,0,0,0.7)` blur), nested boxes-inside-boxes, or generic blue web pills (`#2563eb` / `#3b82f6`).
+  - NEVER place a `32–44px` translucent gray square box holding a monochrome stroke-only wireframe `<svg>` (clock/star/arrow/bolt) paired with a white title + muted gray subtitle.
+  - NEVER put Unicode emojis (`⚔️`, `🛡️`, `🔥`, `⚡`, `🔊`) in gameplay buttons or HUD badges.
+- **World-first & mobile ergonomics**: Live playable opening shot, clear Start CTA (`data-pressmake-start="true"`, `data-pm-control="start"`), title overlay <= 35% fighter/hero coverage, phone labels `16–18px`, hitboxes `>= 44×44` (`48×48` preferred), `>= 8px` gaps, `max(env(safe-area-inset-<edge>, 0px), var(--pm-safe-area-inset-<edge>, 0px))` + `>= 8px` gutter, `viewport-fit=cover`, zero overflow at `390×844` / `844×390`. Reuse `@pressmake/game-sdk`: `mountUniversalUiSurface` / `createUniversalUiSurfaceAdapter`, `createVisualDirection`, `createProceduralSurfaceTexture`, `mountUiSkinBundle`, `mountNineSliceSkinLayer`, `mountDiegeticCardSurface`, `createCanvasNineSliceCache`, `createVitalityBarController`, `createFirstActionHint`.
 
-## 2. The 2-Asset Cohesive Art Recipe (Optional Art-Backed 9-Slice)
-Keep UI hierarchy and localized text 100% live in DOM/code; never bake HUD text into generated images. When image generation is enabled, use at most **2 targeted calls** (plus 1 conditional retry/slot) via `sprite` slots rather than one mixed sheet:
-1. **Call 1 — Signature Emblem / Title Mark**: One isolated emblem or title ornament with generous exterior margin, matching the scene palette and material.
-2. **Call 2 — Reusable Front-On 9-Slice Frame**: Reference the accepted emblem/scene where supported. Prompt template:
-   > One empty front-facing UI frame for [game and surface]. Use [palette, material and motif] under flat directional light. Leave a clean margin around the silhouette. Detail belongs in the four corners. Keep the sides straight and visually even and the center quiet enough for live text. Use true alpha or a perfectly flat [chosen key color] backdrop. Exclude letters, symbols, perspective and external shadows.
-3. **Call 3 (Conditional)**: One blank focal button/bar OR one targeted retry if Call 2's 9-slice validation falls back to `ornament-only`.
-4. **Alpha & 9-Slice Mounting**: Preserve native-alpha PNGs verbatim (never double-key!); for opaque chroma outputs run border-connected keying with edge despill + guard trim. Mount validated `UiSkinDescriptor` via a decorative `pointer-events: none` CSS `border-image` layer (or Canvas/Phaser 9-draw cache) so hitboxes and live localization stay independent.
+## 2. Mandatory Art-Backed 9-Slice Card Frames & Painted Skill Badges
+Keep UI text 100% live in DOM/code (never bake text into art). For cards, modals, shops, and settlement plaques, follow the **9-Slice Frame + Painted Badge** pipeline (`references/in-game-diegetic-ui.md`):
+1. **Card/Panel 9-Slice Skin (`pressmake_asset` `action: "generate_ui_skin"`)**: Generate a world-matched alpha-cleaned emblem + validated 9-slice frame (`assets/ui/ui-skin.descriptor.json`) or custom card plate (`generate_image` → `process_image` `bg_remove` + `trim`). Mount via `mountUiSkinBundle` / `mountNineSliceSkinLayer` / `mountDiegeticCardSurface` (`pointer-events: none` `border-image` layer) or `createCanvasNineSliceCache` / Phaser 9-slice.
+2. **Painted Full-Color Skill / Item / Relic Badges**: Every skill, upgrade, relic, or shop icon MUST be painted full-color artwork (`pressmake_asset` `generate_image` → `process_image` `bg_remove` with `despill: true`, `removeInteriorHoles: true`, `trim`) rendered as `<img>` / Phaser sprite — reserve crisp inline `<svg>` paths strictly for minimal HUD glyphs (play/pause/mute), never card skill icons.
+3. **Alpha & Fallback Hygiene**: Preserve native-alpha PNGs verbatim (never double-key); on `ornament-only` fallback, keep the `createProceduralSurfaceTexture` + chamfered/material-rimmed base frame rather than dark glass.
 
 ## 3. AAA Mobile-Native Controls by Mechanic × Orientation
 Choose touch controls from the game's core verbs and orientation via `@pressmake/game-sdk` (`mountMobileControls`, `createMobileGestureRecognizer`, `selectMobileControlParadigm`). Never dump a desktop keyboard or dual D-pad wall onto a portrait phone:
@@ -41,5 +39,6 @@ Choose touch controls from the game's core verbs and orientation via `@pressmake
 ## 4. Two-Second Diegetic First-Action Hint
 Immediately after Start, display a lightweight ghost-thumb / directional stroke and 2–3 localized words beside the gameplay touch zone (e.g., `轻点出招`, `后滑闪避`, `长按格挡`, `拖动走位`). Show for up to two seconds, hide on the first confirmed matching action, keep the cue static under `prefers-reduced-motion`, and allow replay from Pause.
 
-## 5. Multi-Viewport & Clean-Cover Verification
-Verify `desktop` (`1280×720`), `mobile` (`390×844`), and `mobile-landscape` (`844×390`) when supported. Keep `data-pm-hud`, `data-pm-control`, `data-pressmake-start`, keyboard `Escape` pause with focus return, and `pressmake:capture-clean-cover` hide/restore wired cleanly.
+## 5. Multi-Viewport, Clean-Cover & SaaS-Veto Verification
+Verify `desktop` (`1280×720`), `mobile` (`390×844`), and `mobile-landscape` (`844×390`) when supported. Keep `data-pm-hud`, `data-pm-card`, `data-pm-control`, `data-pressmake-start`, keyboard `Escape` pause with focus return, and `pressmake:capture-clean-cover` hide/restore wired cleanly.
+- **SaaS Template Vibe Veto (One-Strike Reject)**: Inspect real upgrade/shop/settlement screenshots and `IN_GAME_SAAS_CARD_SLOP` audit findings; if any in-game card/panel reads like a Web SaaS dashboard/pricing card instead of an in-world game artifact, reject and rebuild it with 9-slice frames + painted badge art before shipping.

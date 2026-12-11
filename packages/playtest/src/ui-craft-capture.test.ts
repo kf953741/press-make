@@ -604,4 +604,72 @@ describe("Browser-bound game UI evidence", () => {
     expect(result).toMatchObject({ source: "head-socket", sharedDisposals: 0, hasClear: true, hasSubject: true });
     expect(result.after).toEqual(result.before);
   }));
+
+  it("collects live DOM cardSurfaces in Chromium to flag AI SaaS upgrade cards and pass 9-slice/painted-badge cards + frameless HUD", async () => withChromium(async browser => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    const artDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    await page.setContent(`<!doctype html>
+      <style>
+        html,body { margin:0; width:100%; height:100%; background:#0a0f1c; font-family:system-ui; }
+        .top-hud { position:fixed; top:12px; left:16px; padding:8px 16px; width:180px; height:60px; background:rgba(15,23,42,0.72); border:1px solid rgba(255,255,255,0.12); border-radius:14px; color:#fff; }
+        .saas-row, .craft-row { display:flex; gap:16px; padding:96px 40px 16px; }
+        .saas-card {
+          width:260px; height:140px; padding:16px; text-align:left;
+          background:rgba(15,23,42,0.88); border:1px solid rgba(255,255,255,0.12); border-radius:16px;
+          color:#f8fafc; display:flex; flex-direction:column; gap:8px;
+        }
+        .saas-icon-box {
+          width:36px; height:36px; border-radius:8px; background:rgba(255,255,255,0.08);
+          border:1px solid rgba(255,255,255,0.12); display:flex; align-items:center; justify-content:center;
+        }
+        .saas-title { color:#ffffff; font-size:16px; font-weight:700; }
+        .saas-desc { color:#94a3b8; font-size:13px; }
+        .craft-card {
+          position:relative; width:260px; height:140px; padding:16px; text-align:left;
+          background:rgba(15,23,42,0.88); border:1px solid rgba(255,255,255,0.12); border-radius:16px;
+          color:#f8fafc; display:flex; flex-direction:column; gap:8px;
+        }
+        .craft-card-skin {
+          position:absolute; inset:0; pointer-events:none; border:12px solid transparent;
+          border-image-source:url("${artDataUrl}"); border-image-slice:12 fill;
+        }
+      </style>
+      <div class="top-hud" data-pm-hud="wave-score">WAVE 2 · 1,240</div>
+      <div class="saas-row" id="saas-modal" role="dialog">
+        <button id="saas-upgrade-1" class="upgrade-card saas-card" data-pm-card="upgrade">
+          <span class="saas-icon-box"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#cbd5e1" stroke-width="1.5"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
+          <span class="saas-title">极速充能</span>
+          <span class="saas-desc">技能冷却缩短 20%</span>
+        </button>
+      </div>
+      <div class="craft-row" id="craft-modal">
+        <button id="craft-upgrade-1" class="upgrade-card craft-card" data-pm-card="upgrade">
+          <div class="pm-ui-skin-layer craft-card-skin" data-pm-decorative="true"></div>
+          <span class="saas-title">星门共振</span>
+          <span class="saas-desc">光束贯穿并触发电弧</span>
+        </button>
+        <button id="craft-upgrade-2" class="upgrade-card craft-card" data-pm-card="upgrade">
+          <img src="${artDataUrl}" width="44" height="44" alt="badge" />
+          <span class="saas-title">陨铁护盾</span>
+          <span class="saas-desc">护盾上限 +35</span>
+        </button>
+      </div>
+    `);
+    await page.waitForFunction(() => Array.from(document.querySelectorAll("img")).every((img) => img.complete && img.naturalWidth > 0));
+    const collected = await page.evaluate<{
+      probeDetected: boolean;
+      cardSurfaces: Array<{ target: string; hasArtFrameTexture?: boolean; hasPaintedBadgeImage?: boolean; monochromeWireframeSvgCount?: number; hasWireframeIconBox?: boolean }>;
+    }>(IN_PAGE_COLLECT_UI_CRAFT_FN);
+    expect(collected.probeDetected).toBe(true);
+    // Frameless top HUD with data-pm-hud is excluded from cardSurfaces
+    expect(collected.cardSurfaces.some((c) => c.target === "wave-score")).toBe(false);
+    expect(collected.cardSurfaces).toHaveLength(3);
+
+    const report = evaluateUiCraftAudit({
+      profile: "advisory",
+      viewports: [{ viewportId: "desktop", phase: "upgrade", cardSurfaces: collected.cardSurfaces as never }],
+    });
+    expect(report.findings.map((f) => f.code)).toEqual(["IN_GAME_SAAS_CARD_SLOP"]);
+    expect(report.findings[0]?.message).toContain("gray wireframe SVG icon box");
+  }));
 });

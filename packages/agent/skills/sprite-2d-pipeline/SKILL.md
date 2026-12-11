@@ -6,33 +6,29 @@ description: 2D sprite asset authoring, procedural v1 to reversible assetSlotId 
 # 2D Sprite & Tile Pipeline
 
 ## 0. Visual reference → procedural v1 → reversible `assetSlotId` swap
-- Ship a playable v1 immediately using `ArtRecipe`-aligned procedural silhouettes/gradients and locked hurtbox constants while queuing slow sprites/tiles with `waitSeconds: 0`. Use `pressmake_asset` with `resume_media` and then `process_image`.
-- Bind each sprite or tile using `slotId` in `src/assets.manifest.json` and the same `assetSlotId` on the stage object, beside its `editableProps` and `tuningKeys` so creators can swap or undo art live at 0 tokens without shifting `(0.5, 1)` anchors, hurtboxes, or feel.
+- Ship a playable v1 using `ArtRecipe` silhouettes/gradients and locked hurtbox constants while queuing slow sprites/tiles (`waitSeconds: 0` → `pressmake_asset` `resume_media` → `process_image`).
+- Bind every sprite/tile via `slotId` in `src/assets.manifest.json` and matching `assetSlotId` beside `editableProps`/`tuningKeys` for 0-token live art swaps without shifting `(0.5, 1)` anchors or hurtboxes.
 
 ## 1. Generate for cutout
-- Prompt on a flat saturated key background (`#FF00FF` or `#00FF00`), single full-body subject, no cast shadow, consistent view; share one reference image across frames.
-- Sheets: explicit grid (e.g. 4×2, equal cells, centered, shared baseline). Pass `waitSeconds: 0` to generate concurrently while coding, then collect via `resume_media` (`kind: "image"`, `waitSeconds: 0`) before matting/normalizing.
+- Prompt on flat saturated key color (`#FF00FF` or `#00FF00`), single full-body subject, no cast shadow, consistent view; reuse one reference across frames.
+- Sheets: explicit grid (e.g. 4×2, equal cells, shared baseline). Pass `waitSeconds: 0` to batch while coding, then `resume_media` (`kind: "image"`, `waitSeconds: 0`).
 
-## 2. Clean alpha with `pressmake_asset` using `action: "process_image"` (or `@pressmake/engine-phaser-2d` sprite cutout helpers)
-1. `op: "bg_remove"` with `keyColorHex`, `tolerance` 24–36, `feather` 4–8, `despill: true` (hue-safe edge halo cleanup that protects warm reds/oranges on `#FF00FF`), and `removeInteriorHoles: true` (always clear enclosed pockets between limbs, scarves, and spring coils).
-2. **Connected-component debris removal**: Run connected-component analysis (`removeDisconnectedDebrisRgba` / `inspectSpriteComponents` in `@pressmake/engine-phaser-2d`) to purge all disconnected fragments `<1.5%` of the primary subject area so zero floating sky/scarf specks survive cutout.
-3. `op: "trim"` with `padding: 2`.
-4. Pixel art: `op: "fix_pixel_art"` then verify with `pressmake_asset` (`action: "check_pixel_art"`); resize with `interpolation: "nearest"`, `pixelArt: true` (Phaser) or Nearest filter (Godot).
+## 2. Clean alpha with `pressmake_asset` (`action: "process_image"`) or `@pressmake/engine-phaser-2d`
+1. `op: "bg_remove"` with `keyColorHex`, `tolerance` 24–36, `feather` 4–8, `despill: true` (protects warm reds/oranges on `#FF00FF`), and `removeInteriorHoles: true` (clears enclosed pockets between limbs, scarves, spring coils).
+2. **Debris removal**: Run `removeDisconnectedDebrisRgba` / `inspectSpriteComponents` (`@pressmake/engine-phaser-2d`) to drop disconnected fragments `<1.5%` of primary area so zero floating specks survive.
+3. `op: "trim"` (`padding: 2`). Pixel art: `op: "fix_pixel_art"` → `pressmake_asset` (`action: "check_pixel_art"`); resize with `interpolation: "nearest"`, `pixelArt: true` (Phaser) or Nearest (Godot).
 
 ## 3. Animation frames that don't jitter
-- **Never fake animation with one static pose**: Platformer protagonists require distinct `Idle` (grounded standing, ≥2 frames), `Run` (≥4-frame stride cycle), `Jump`, and `Fall` frames scaled to consistent anatomical height and placed on one uniform symmetric canvas (`origin(0.5, 1)`) so `setFlipX` mirrors in place without horizontal or vertical pop.
-- **Vertical mechanical props (springs / jump pads)**: Align `idle`, `compressed`, and `extended` frames to identical baseplate width and shared bottom-center baseline (`origin(0.5, 1.0)`) so bounce motion is purely vertical and the baseplate never shifts.
-- `op: "grid_split"` (`cols`, `rows`, `prefix`, `skipEmpty: true`, `emitAtlasJson: true`) extracts cells, then run `op: "normalize_frames"` (union opaque bbox, `bottom-center` default or `center` for flyers/VFX; verify `maxAnchorDriftAfterPx` ≤1 px).
-- Runtime: origin `(0.5, 1)` for grounded actors; 8–14 fps character loops, 18–24 fps VFX.
+- **Never fake animation with one static pose**: Platformer heroes need distinct grounded `Idle` (≥2 frames), `Run` (≥4-frame stride), `Jump`, and `Fall` frames at consistent height on one uniform symmetric canvas (`origin(0.5, 1)`) so `setFlipX` mirrors cleanly with zero pop.
+- **Vertical springs / jump pads**: Align `idle`, `compressed`, `extended` to identical baseplate width and bottom-center baseline (`origin(0.5, 1.0)`) so rebound is purely vertical.
+- `op: "grid_split"` (`cols`, `rows`, `prefix`, `skipEmpty: true`, `emitAtlasJson: true`), then `op: "normalize_frames"` (`bottom-center` default, `center` for flyers/VFX; `maxAnchorDriftAfterPx` ≤1 px). Runtime: `origin(0.5, 1)`; 8–14 fps characters, 18–24 fps VFX.
 
-## 4. Tiles, backgrounds & lighting maps
-- `op: "make_tileable"` (`blendFraction` 0.15) for ground/walls/backgrounds; confirm `seamErrorAfter` < `seamErrorBefore`.
-- `op: "derive_pbr"` writes tangent-space normal (`normalOutputPath`) and roughness (`roughnessOutputPath`) maps for Phaser `Light2D` or Godot `CanvasTexture`.
+## 4. Tiles, UI card frames & painted skill badges
+- `op: "make_tileable"` (`blendFraction` 0.15) for ground/walls/backgrounds (`seamErrorAfter` < `seamErrorBefore`); `op: "derive_pbr"` for tangent-space normal + roughness maps (`Light2D` / `CanvasTexture`).
+- **In-Game UI Cards & Badges (Zero SaaS Slop)**: Generate world-matched 9-slice card/panel frames via `pressmake_asset` (`action: "generate_ui_skin"`) and painted full-color skill/upgrade/relic badges via `generate_image` → `bg_remove` + `trim` under `assets/ui/`. Never substitute monochrome wireframe SVGs inside dark gray rounded boxes for game skill icons.
 
 ## 5. Register & bind
-- Ship under `assets/sprites/`, `assets/tiles/`; register each in `src/assets.manifest.json` (`slotId`, `adoptedPath`, kind `sprite` / `spritesheet` / `background`, valid `provenance.source` `"generated" | "procedural" | "user-upload" | "library-cc0"`, `provenance.license`, `adoptedHash` as SHA-256) for safe reversible slot swaps.
-- Store frame width/height and anchor in named constants, never magic numbers.
+- Ship under `assets/sprites/`, `assets/tiles/`, `assets/ui/`; register in `src/assets.manifest.json` (`slotId`, `adoptedPath`, kind `sprite`/`spritesheet`/`background`, `provenance.source`: `"generated" | "procedural" | "user-upload" | "library-cc0"`, `provenance.license`, SHA-256 `adoptedHash`). Store frame size & anchor in named constants.
 
 ## 6. Hitbox fairness
-- Player hurtbox 70–80% of visible silhouette centered on torso; pickups 110–120% radius; enemy hitboxes match telegraphs.
-- Verify at 390×844 that touch-scale interactables stay readable (≥32 px tall).
+- Player hurtbox 70–80% of visible silhouette; pickups 110–120% radius; enemy hitboxes match telegraphs; phone interactables ≥32 px tall at 390×844.
