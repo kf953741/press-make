@@ -6,8 +6,8 @@ description: Three.js ArtRecipe, RuntimeSession, offline assets, live edits and 
 # Three.js 3D Creator
 
 ## 0. First-60-Second Vertical Slice Order
-1. **Land a minimal `src/main.ts` first**. Real camera, lit playfield, playable subject, desktop/touch input changing game state, HUD, seeded reset. Separate attract mode from play.
-2. **Dispatch slow 3D/image/audio jobs in parallel** (`waitSeconds: 0`) without waiting for `resume_media`.
+1. **Land minimal `src/main.ts` first**: real camera, lit playfield, playable subject, desktop/touch state input, HUD, seeded reset; separate attract from play.
+2. **Queue slow 3D/image/audio in parallel** (`waitSeconds: 0`) without blocking on `resume_media`.
 3. Split track/HUD/AI modules, adopt assets with fallbacks, add VFX/audio, verify (`references/live-growth-workflow.md`).
 
 ## 1. Imports (offline only)
@@ -16,13 +16,11 @@ Relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/
 ## 2. ArtRecipe, Capabilities & RuntimeSession
 - **ArtRecipes**: `sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir` (static import).
 - **Capabilities**: `/capabilities/{action-driving,tactile-object-studio,rule-puzzle-mechanics,world-dressing}`; `/craft` for materials, sky, camera, event audio.
-- Load doc + behavior modules into `RuntimeSession` (60 Hz step, `present` interpolation); pass project epoch + expected revision in `applyEditCommand` (`references/three-runtime-api.md`).
+- Load doc + behavior modules into `RuntimeSession` (60 Hz step, `present` interpolation); pass epoch + expected revision to `applyEditCommand` (`references/three-runtime-api.md`).
 
 ## 3. LookSpec, 120 Hz Anti-Jitter & Schemas
-Pass `lookSpec` + `./art-recipe.json` to `createOriginalThreeGame`; sim in `onFixedStep(ctx, dt)`, reset in `onReset(ctx, seed)`, render in `onFrame(ctx, dt)`.
-**120 Hz Anti-Jitter Rule (MUST)**:
-- Any `while (accumulator >= FIXED_DT)` loop MUST use `@pressmake/game-sdk` `createFixedStepPresentation` (`lerpPresentationValue` / `lerpPresentationAngle`) or equivalent `alpha = accumulator / FIXED_DT` dual-snapshot interpolation: `capture()` per step, `reset()` on spawn/teleport/restart, `sample()` **once per frame** feeding player mesh, rivals, chase camera, and VFX mounts.
-- Drive camera shake, ripples, rain, and idle spin with continuous `renderTime += frameDt`, never stepped `simTime`. Never chase uninterpolated positions with variable-`dt` camera lerp.
+Pass `lookSpec` + `./art-recipe.json` to `createOriginalThreeGame` (`onFixedStep(ctx, dt)`, `onReset(ctx, seed)`, `onFrame(ctx, dt)`).
+- **120 Hz Anti-Jitter (MUST)**: Any `while (accumulator >= FIXED_DT)` loop MUST use `@pressmake/game-sdk` `createFixedStepPresentation` (`lerpPresentationValue`/`lerpPresentationAngle`) or `alpha = accumulator / FIXED_DT` dual-snapshot interpolation: `capture()` per step, `reset()` on spawn/teleport/restart, **one** `sample()`/frame for player, rivals, chase camera & VFX; drive shake/ripples/rain/spin with continuous `renderTime += frameDt` (never stepped `simTime` or variable-`dt` lerp on uninterpolated poses).
 
 ```ts
 import { BoxGeometry, Group, Mesh, type AnimationClip } from "three";
@@ -56,7 +54,7 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
 }
 ```
 
-Wire `createStageDirectEditBridge` (`getObjects: () => game.getProjectionObjects()`, `getStateSummary`, `isReady`, `depthOrder: "lower-first"`). Use stable IDs/`aliases`/`object3d`, expose `tuningKeys` only when read in `onFixedStep`, and route `onLiveObjectPatch` to `game.applyObjectPatch(id, patch, meta)` with ACK.
+Wire `createStageDirectEditBridge` (`getObjects: () => game.getProjectionObjects()`, `getStateSummary`, `isReady`, `depthOrder: "lower-first"`), stable IDs/`aliases`/`object3d`, `tuningKeys` read in `onFixedStep`, and `onLiveObjectPatch` → `game.applyObjectPatch(id, patch, meta)` ACK.
 
 `src/config.json` (`feel|difficulty|presentation|accessibility`, `min+k*step`, 1:1 keys):
 ```json
@@ -72,7 +70,7 @@ Wire `createStageDirectEditBridge` (`getObjects: () => game.getProjectionObjects
 ```
 
 ## 4. Assets, Batching, Clean Cover & Verification
-- `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`, `assetProfile: "animated-humanoid"|"articulated-vehicle"`; T-pose humanoids support `rig: true` + `animationPresets`/`animationActions`/`animationPrompts`, max 5 clips) → `resume_media` → `process_3d_actor` (`stylePreset` here).
+- `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`, `assetProfile: "animated-humanoid"|"articulated-vehicle"`; T-pose humanoids: `rig: true` + `animationPresets|animationActions|animationPrompts`, <=5 clips) → `resume_media` → `process_3d_actor` (`stylePreset`).
 - Batch props via `mergeStaticProps` (`/scene-dressing`); use `shellOptions.lightingPreset` instead of a 2nd rig. `createOriginalThreeGame` handles `pressmake:capture-clean-cover` & `audioTelemetry`.
 - **3D Audio**: `pressmake_audio` + `resume_media` → `assets/audio/`, wire `createThreeAudioBridge` + telemetry (`references/combat-and-telemetry.md`, `references/racing-audio.md`).
 - **GPU VFX**: `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` (`/vfx-presets`), custom `.vfx.json` via `create_vfx_recipe` + `vfx.registerRecipe` (`references/custom-vfx-authoring.md`), `vfx.update(ctx.tick / 60)`, `vfx.reset()` in `onReset`.
