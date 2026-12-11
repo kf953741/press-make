@@ -11,8 +11,9 @@ export interface CarState {
   visualYaw: number; // heading + drift slip angle
   speed: number; // m/s
   steer: number; // -1..1
+  slipAngle: number; // signed continuous drift slip angle (radians)
   driftAmount: number; // 0..1
-  driftDir: number; // -1..1
+  driftDir: number; // -1..1 continuous smoothed drift side
   nitroAmount: number; // 0..1
   nitroActive: boolean;
   braking: boolean;
