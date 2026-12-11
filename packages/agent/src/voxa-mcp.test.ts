@@ -230,6 +230,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         return mcpJsonResponse(body.id, mcpToolResult({ id: "TI2cbb508474e91fb0bdbc55abdeae9733", status: "PENDING" }));
       }
       if (body.params.name === "get_task") {
+        expect(body.params.arguments).not.toHaveProperty("include_beta");
         getTaskCount += 1;
         if (getTaskCount === 1) {
           return mcpJsonResponse(body.id, mcpToolResult({ id: "TI2cbb508474e91fb0bdbc55abdeae9733", status: "IN_PROGRESS", progress: 42 }));

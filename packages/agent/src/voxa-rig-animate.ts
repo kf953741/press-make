@@ -24,8 +24,9 @@ import {
   callVoxaMcpTool,
   defaultVoxaSleep,
   extractMessageFromVoxaErrorRecord,
+  fetchVoxaRestTaskWithBeta,
   formatVoxa3dConcurrencyQueueHint,
-  listVoxaMcpTools,
+  listVoxaMcpToolCapabilities,
   pickVoxaUrlString,
   safeVoxaId,
   VOXA_3D_PHASE_MESSAGES,
@@ -385,6 +386,8 @@ async function pollVoxaTaskUntilReady(
     phaseMessage?: string;
     requireModelUrl?: boolean;
     requireModelId?: boolean;
+    preferModelId?: boolean;
+    includeBeta?: boolean;
     pollIntervalMs: number;
     maxPollAttempts: number;
     deadline: number;
@@ -401,10 +404,13 @@ async function pollVoxaTaskUntilReady(
     opts.signal?.throwIfAborted();
     let task: Record<string, unknown>;
     try {
+      const getTaskArgs: Record<string, unknown> = opts.includeBeta
+        ? { task_id: taskId, include_beta: true }
+        : { task_id: taskId };
       task = await callVoxaMcpTool(
         cfg,
         "get_task",
-        { task_id: taskId, include_beta: true },
+        getTaskArgs,
         opts.signal,
       );
       consecutiveErrors = 0;
@@ -423,9 +429,17 @@ async function pollVoxaTaskUntilReady(
       : undefined;
 
     if (statusUpper === "SUCCEEDED" || statusUpper === "COMPLETED") {
-      const modelId = extractModelIdFromTask(task, secrets);
-      const rigVersionId = extractRigVersionIdFromTask(task, secrets);
-      const modelUrl = extractModelUrlFromTask(task);
+      let modelId = extractModelIdFromTask(task, secrets);
+      let rigVersionId = extractRigVersionIdFromTask(task, secrets);
+      let modelUrl = extractModelUrlFromTask(task);
+      if ((opts.requireModelId || opts.preferModelId) && !modelId && !rigVersionId) {
+        const restTask = await fetchVoxaRestTaskWithBeta(cfg, taskId, opts.signal);
+        if (restTask) {
+          modelId = extractModelIdFromTask(restTask, secrets) ?? modelId;
+          rigVersionId = extractRigVersionIdFromTask(restTask, secrets) ?? rigVersionId;
+          modelUrl = modelUrl ?? extractModelUrlFromTask(restTask);
+        }
+      }
       const missingUrl = opts.requireModelUrl && !modelUrl;
       const missingId = opts.requireModelId && !modelId && !rigVersionId;
       if ((missingUrl || missingId) && attempt + 1 < opts.maxPollAttempts && opts.now() < opts.deadline) {
@@ -533,6 +547,7 @@ async function downloadWithVoxaUrlRefresh(
       const refreshed = await pollVoxaTaskUntilReady(cfg, params.taskId, {
         actionLabel: `${params.actionLabel} URL refresh`,
         requireModelUrl: true,
+        includeBeta: false,
         pollIntervalMs: params.pollIntervalMs,
         maxPollAttempts: Math.min(params.maxPollAttempts, 10),
         deadline: params.deadline,
@@ -615,9 +630,12 @@ export async function rigVoxaModel3dTask(
 
     // 1. Probe MCP tools/list unless resuming an already-submitted cloud rig/animate flow
     let canRemesh = true;
+    let getTaskSupportsIncludeBeta = false;
     if (!rigTaskId && !remeshTaskId && !voxaRiggedModelId && !rigIdempotencyKey && !remeshIdempotencyKey) {
-      const availableTools = await listVoxaMcpTools(cfg, opts?.signal);
-      if (availableTools !== null) {
+      const caps = await listVoxaMcpToolCapabilities(cfg, opts?.signal);
+      if (caps !== null) {
+        const availableTools = caps.tools;
+        getTaskSupportsIncludeBeta = caps.getTaskSupportsIncludeBeta;
         if (!availableTools.includes("rig_model")) {
           return {
             rigged: false,
@@ -634,11 +652,12 @@ export async function rigVoxaModel3dTask(
       }
     }
 
-    // 2. Resolve reusable `model_id` via get_task(..., include_beta: true)
+    // 2. Resolve reusable `model_id` via MCP get_task (or REST GET /openapi/v1/tasks/{id}?include_beta=true fallback)
     if (!voxaModelId && cleanBaseTaskId && !rigTaskId && !voxaRiggedModelId) {
       const baseRes = await pollVoxaTaskUntilReady(cfg, cleanBaseTaskId, {
-        actionLabel: "get_task(include_beta)",
+        actionLabel: "get_task",
         requireModelId: true,
+        includeBeta: getTaskSupportsIncludeBeta,
         pollIntervalMs,
         maxPollAttempts: Math.min(maxPollAttempts, 10),
         deadline,
@@ -650,7 +669,7 @@ export async function rigVoxaModel3dTask(
       if (!voxaModelId) {
         return {
           rigged: false,
-          rigFallbackReason: "Voxa3D task did not expose a reusable model_id (include_beta: true); falling back to local auto-rigging",
+          rigFallbackReason: "Voxa3D task did not expose a reusable model_id; falling back to local auto-rigging",
         };
       }
       emitCheckpoint({ voxaModelId });
@@ -707,6 +726,7 @@ export async function rigVoxaModel3dTask(
         actionLabel: "remesh_model",
         phaseMessage: VOXA_3D_PHASE_MESSAGES.remeshing,
         requireModelId: true,
+        includeBeta: getTaskSupportsIncludeBeta,
         pollIntervalMs,
         maxPollAttempts,
         deadline,
@@ -857,6 +877,8 @@ export async function rigVoxaModel3dTask(
         actionLabel: "rig_model",
         phaseMessage: VOXA_3D_PHASE_MESSAGES.rigging,
         requireModelUrl: true,
+        preferModelId: true,
+        includeBeta: getTaskSupportsIncludeBeta,
         pollIntervalMs,
         maxPollAttempts,
         deadline,

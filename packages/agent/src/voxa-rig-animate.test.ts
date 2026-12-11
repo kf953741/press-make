@@ -136,7 +136,7 @@ describe("Item 121 · Voxa3D cloud auto-rigging, animation, remesh & fallback", 
         return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_gen_1", status: "PENDING" }));
       }
       if (name === "get_task") {
-        expect(args.include_beta).toBe(true);
+        expect(args).not.toHaveProperty("include_beta");
         if (args.task_id === "vx_gen_1") {
           return mcpJsonResponse(
             rpc.id,
@@ -1335,5 +1335,126 @@ describe("Item 121 · Voxa3D cloud auto-rigging, animation, remesh & fallback", 
     );
     expect(legacyRemeshDone.rigged).toBe(true);
     expect(capturedPostRemeshKey).toBe("job_leg:rig:remeshed:mdl_remeshed_new");
+  });
+
+  it("omits include_beta on MCP get_task when schema lacks it and falls back to REST GET /openapi/v1/tasks/{id}?include_beta=true for model_id", async () => {
+    const fx = await getRealHumanoidFixtures();
+    const journal = createJournal();
+    const restCalls: Array<{ url: string; auth: string | null }> = [];
+    const getTaskArgsSeen: Array<Record<string, unknown>> = [];
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      if (url === "https://cdn.voxa3d.ai/rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      if (url === "https://cdn.voxa3d.ai/idle.glb") return new Response(new Uint8Array(fx.singleClips.idle!));
+
+      if (url.startsWith("https://voxa3d.ai/openapi/v1/tasks/")) {
+        expect(init?.method).toBe("GET");
+        const headers = new Headers(init?.headers);
+        restCalls.push({ url, auth: headers.get("Authorization") });
+        if (url === "https://voxa3d.ai/openapi/v1/tasks/vx_no_beta_gen?include_beta=true") {
+          return new Response(
+            JSON.stringify({ id: "vx_no_beta_gen", status: "SUCCEEDED", model_id: "mdl_rest_base" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url === "https://voxa3d.ai/openapi/v1/tasks/vx_no_beta_rig?include_beta=true") {
+          return new Response(
+            JSON.stringify({ data: { id: "vx_no_beta_rig", status: "SUCCEEDED", result: { model_id: "mdl_rest_rigged", model_url: "https://cdn.voxa3d.ai/rigged.glb" } } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+      }
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, {
+          tools: [
+            { name: "text_to_3d" },
+            {
+              name: "get_task",
+              inputSchema: {
+                type: "object",
+                properties: { task_id: { type: "string" }, wait_seconds: { type: "integer" } },
+                additionalProperties: false,
+              },
+            },
+            { name: "rig_model" },
+            { name: "animate_model" },
+          ],
+        });
+      }
+      const name = rpc.params?.name ?? "";
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_no_beta_gen", status: "PENDING" }));
+      if (name === "rig_model") {
+        expect(args.model_id).toBe("mdl_rest_base");
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_no_beta_rig", status: "PENDING" }));
+      }
+      if (name === "animate_model") {
+        expect(args.model_id).toBe("mdl_rest_rigged");
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_no_beta_anim", status: "PENDING" }));
+      }
+      if (name === "get_task") {
+        getTaskArgsSeen.push(args);
+        if ("include_beta" in args) {
+          return mcpJsonResponse(
+            rpc.id,
+            mcpToolResult(
+              { error: { message: 'invalid params: validating "arguments": validating root: unexpected additional properties ["include_beta"]' } },
+              true,
+            ),
+          );
+        }
+        if (args.task_id === "vx_no_beta_gen") {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_no_beta_gen", status: "SUCCEEDED", model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" } }));
+        }
+        if (args.task_id === "vx_no_beta_rig") {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_no_beta_rig", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/rigged.glb" } }));
+        }
+        if (args.task_id === "vx_no_beta_anim") {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_no_beta_anim", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/idle.glb" } }));
+        }
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name} (${url})`);
+    });
+
+    const res = await generateModel3dWithJournal({
+      projectId: "proj-no-include-beta",
+      config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_real_key", fetchImpl },
+      request: {
+        idempotencyKey: "op-no-include-beta",
+        providerAccountId: "default",
+        prompt: "knight hero",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        texture: true,
+        pbr: true,
+        rig: true,
+        animationPreset: "idle",
+      },
+      journal,
+      sleepImpl: async () => {},
+    });
+    expect(res.outcome).toMatchObject({
+      outcome: "completed",
+      rigged: true,
+      voxaModelId: "mdl_rest_base",
+      rigTaskId: "vx_no_beta_rig",
+      animationTaskId: "vx_no_beta_anim",
+    });
+    expect(getTaskArgsSeen.length).toBeGreaterThan(0);
+    for (const seen of getTaskArgsSeen) {
+      expect(seen).not.toHaveProperty("include_beta");
+    }
+    expect(restCalls).toEqual([
+      { url: "https://voxa3d.ai/openapi/v1/tasks/vx_no_beta_gen?include_beta=true", auth: "Bearer vx_real_key" },
+      { url: "https://voxa3d.ai/openapi/v1/tasks/vx_no_beta_rig?include_beta=true", auth: "Bearer vx_real_key" },
+    ]);
   });
 });

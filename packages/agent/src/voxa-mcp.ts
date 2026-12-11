@@ -666,24 +666,105 @@ export async function callVoxaMcpTool(
   return payload;
 }
 
-export async function listVoxaMcpTools(
+export interface VoxaMcpToolCapabilities {
+  readonly tools: string[];
+  readonly getTaskSupportsIncludeBeta: boolean;
+}
+
+export async function listVoxaMcpToolCapabilities(
   cfg: Model3dProviderConfig,
   signal?: AbortSignal,
-): Promise<string[] | null> {
+): Promise<VoxaMcpToolCapabilities | null> {
   try {
     const listRes = await callVoxaMcpRpc(cfg, "tools/list", {}, "tools/list", signal);
     const rawTools = Array.isArray(listRes.tools) ? listRes.tools : [];
-    return rawTools
-      .map((item) => {
-        const rec = asRecord(item);
-        return typeof rec?.name === "string" ? rec.name : "";
-      })
-      .filter(Boolean);
+    const tools: string[] = [];
+    let getTaskSupportsIncludeBeta = false;
+    for (const item of rawTools) {
+      const rec = asRecord(item);
+      const name = typeof rec?.name === "string" ? rec.name : "";
+      if (!name) continue;
+      tools.push(name);
+      if (name === "get_task") {
+        const schema = asRecord(rec?.inputSchema);
+        const props = asRecord(schema?.properties);
+        if (props && Object.prototype.hasOwnProperty.call(props, "include_beta")) {
+          getTaskSupportsIncludeBeta = true;
+        }
+      }
+    }
+    return { tools, getTaskSupportsIncludeBeta };
   } catch (err) {
     if (err instanceof Model3dProviderError && err.providerCode === -32601) {
       return null;
     }
     throw err;
+  }
+}
+
+export async function listVoxaMcpTools(
+  cfg: Model3dProviderConfig,
+  signal?: AbortSignal,
+): Promise<string[] | null> {
+  const caps = await listVoxaMcpToolCapabilities(cfg, signal);
+  return caps ? caps.tools : null;
+}
+
+export function resolveVoxaRestTaskUrl(baseUrl: string | undefined, taskId: string): string {
+  const endpointUrl = normalizeVoxaEndpoint(baseUrl);
+  const parsed = new URL(endpointUrl);
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  const prefix = cleanPath.endsWith("/mcp") ? cleanPath.slice(0, -"/mcp".length) : "";
+  parsed.pathname = `${prefix}/openapi/v1/tasks/${encodeURIComponent(taskId)}`;
+  parsed.search = "?include_beta=true";
+  parsed.hash = "";
+  return parsed.toString();
+}
+
+export async function fetchVoxaRestTaskWithBeta(
+  cfg: Model3dProviderConfig,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | undefined> {
+  const secrets = allSecrets(cfg);
+  const cleanId = safeVoxaId(taskId, secrets);
+  if (!cleanId) return undefined;
+  const endpointUrl = normalizeVoxaEndpoint(cfg.baseUrl);
+  const authHeaders = resolveVoxaAuthHeader(endpointUrl, cfg.apiKey);
+  const restUrl = resolveVoxaRestTaskUrl(cfg.baseUrl, cleanId);
+  const fetchFn = cfg.fetchImpl ?? fetch;
+  const timeoutMs = cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+
+  let response: Response;
+  try {
+    response = await fetchFn(restUrl, {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        ...authHeaders,
+        Accept: "application/json",
+      },
+      signal: combineSignal(signal, timeoutMs),
+    });
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) throw err;
+    return undefined;
+  }
+
+  if (response.redirected || !response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return undefined;
+  }
+
+  try {
+    const rawBody = await readBoundedText(response, MAX_JSON_RESPONSE_BYTES);
+    const parsed: unknown = JSON.parse(rawBody);
+    const root = asRecord(parsed);
+    if (!root) return undefined;
+    return asRecord(root.data) ?? root;
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) throw err;
+    return undefined;
   }
 }
 
@@ -1214,7 +1295,7 @@ export async function pollVoxaMcpModel3dJob(
       opts.onExportFallback?.(fallbackReason);
     }
   }
-  const getTaskArgs: Record<string, unknown> = { task_id: taskId, include_beta: true };
+  const getTaskArgs: Record<string, unknown> = { task_id: taskId };
   if (!opts?.existingExportId && opts?.waitSeconds !== undefined && opts.waitSeconds >= 1 && opts.waitSeconds <= 20) {
     getTaskArgs.wait_seconds = Math.round(opts.waitSeconds);
   }
