@@ -2,40 +2,40 @@
   "schemaVersion": 1,
   "gameTitle": "Pixel Dash",
   "engineId": "phaser-2d",
-  "coreFantasy": "Bound across moonlit tiled rooftops as a red-scarfed pixel fox, chaining coyote-time double jumps and glowing paper lanterns to the Moon Bell Tower.",
-  "coreLoop": "Run & leap across terraced rooftops -> grab golden lantern streaks -> pick a mid-course agility relic -> clear final chasm to ring the Moon Bell Tower",
+  "coreFantasy": "Sprint and chain 8-way air dashes across a rain-soaked neon cyberpunk skyline as a red-scarfed cyber fox, bouncing off neon jump pads, shattering dash recharge crystals, and wall-jumping up towers to breach the Neon Cyber Portal.",
+  "coreLoop": "Run & leap across rain-slicked neon rooftops -> chain jump pads, crumbling glass bridges & dash recharge crystals -> wall-jump hidden coin shortcuts & pick a mid-course cyber relic -> breach the Neon Portal for an S-rank speedrun",
   "keyChoices": [
-    "High lantern rooftop route (bonus combo score) vs safe lower eaves",
-    "Mid-course relic: Wind Stride (+20% air control & jump boost) vs Lantern Magnet (wider pickup aura)"
+    "High crystal-dash & wall-jump bonus star-coin route vs safer lower rooftop eaves",
+    "Mid-course cyber relic: Wind Stride (+14% jump & agile air/wall control) vs Coin Magnet (wider 96px pickup aura + shield restore)"
   ],
   "lockedRules": [
     {
       "id": "lock-platformer-3c",
-      "statement": "Preserve crisp platformer 3C feel including coyote time, jump buffering, and reliable double-jump responsiveness.",
+      "statement": "Preserve crisp Celeste-grade platformer 3C feel including coyote time, jump buffering, variable jump height, apex hang, 8-way air dash, wall slide/wall jump, and reliable double-jump responsiveness.",
       "lockedAtRevision": 1,
       "category": "feel"
     },
     {
       "id": "lock-platformer-clean-restart",
-      "statement": "Restart must cleanly reset position, velocity, lanterns, hull, upgrades, and tick to 0.",
+      "statement": "Restart must cleanly reset position, velocity, star coins, hull, upgrades, checkpoints, speedrun clock, and tick to 0.",
       "lockedAtRevision": 1,
       "category": "rule"
     }
   ],
   "visualDirection": {
-    "palette": ["#14182E", "#F27634", "#FFBE55", "#E43B44", "#FFF1C4"],
-    "camera": "Side-scrolling follow camera with gentle forward look-ahead and parallax moonlit skyline",
+    "palette": ["#080A1C", "#2EF8FF", "#FF2E93", "#FF6B2B", "#FFD94A"],
+    "camera": "120Hz dual-snapshot interpolated side-scrolling follow camera with forward look-ahead and 5-layer neon rain-night skyline parallax",
     "readabilityHierarchy": [
-      "Orange pixel fox & red scarf silhouette",
-      "Warm glowing paper lanterns & Moon Bell goal",
-      "Terracotta-trimmed dark slate rooftops",
-      "Full moon & distant pagoda parallax layer"
+      "Cyber red-scarf fox runner with glowing cyan visor and multi-node physics scarf trail",
+      "Spinning golden/magenta star coins, cyan dash crystals, emerald jump pads & Neon Portal goal",
+      "Rain-slicked steel-masonry rooftops with glowing neon edge trims, water towers, AC units & steam vents",
+      "5-layer depth parallax: twilight indigo-magenta sky + pixel moon, distant megatowers with hover-cars, midground neon signs, and slanted rain with rooftop splashes"
     ],
-    "uiSafeZones": "Keep center 75% playfield clear; compact HUD top corners; touch buttons lower corners.",
+    "uiSafeZones": "Keep center 75% playfield clear; compact cyber-glass HUD top corners; ergonomic touch buttons lower corners.",
     "referenceAssetHashes": []
   },
   "audioDirection": {
-    "mood": "Crisp chiptune jump whoosh, warm pentatonic lantern chimes, celebratory bell fanfare",
+    "mood": "Retro cyber chiptune footsteps, crisp elastic jumps, sonic-boom air dashes, crystalline recharge chimes, ascending coin scales, and celebratory neon portal chord",
     "eventCues": ["objective_hit", "boost", "upgrade_selected", "hazard_hit", "run_clear", "run_fail"]
   },
   "accessibility": {

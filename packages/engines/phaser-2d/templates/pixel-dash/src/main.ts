@@ -28,20 +28,55 @@ const backdropSlot = assetsManifest.slots.find((s) => s.slotId === "title-backdr
 
 const sim = new PixelDashSim(initialValues, initialSeed);
 const audio = new DashAudio();
-const input: SimInput = { left: false, right: false, jump: false, dash: false };
+
+const keyState = {
+  left: false,
+  right: false,
+  up: false,
+  down: false,
+  space: false,
+  touchLeft: false,
+  touchRight: false,
+  touchJump: false,
+  queuedDash: false,
+};
 
 function clearInputs(): void {
-  input.left = input.right = input.jump = input.dash = false;
+  keyState.left = false;
+  keyState.right = false;
+  keyState.up = false;
+  keyState.down = false;
+  keyState.space = false;
+  keyState.touchLeft = false;
+  keyState.touchRight = false;
+  keyState.touchJump = false;
+  keyState.queuedDash = false;
 }
 
 function readInputs(): SimInput {
-  if (!input.dash) return input;
-  input.dash = false;
-  return { ...input, dash: true };
+  const dash = keyState.queuedDash;
+  if (dash) keyState.queuedDash = false;
+  return {
+    left: keyState.left || keyState.touchLeft,
+    right: keyState.right || keyState.touchRight,
+    jump: keyState.space || keyState.up || keyState.touchJump,
+    dash,
+    up: keyState.up,
+    down: keyState.down,
+  };
 }
 
 function queueDash(): void {
-  if (sim.state.phase === "playing") input.dash = true;
+  if (sim.state.phase === "playing") keyState.queuedDash = true;
+}
+
+function formatSpeedrunTime(ms: number): string {
+  const totalCs = Math.floor(Math.max(0, ms) / 10);
+  const cs = totalCs % 100;
+  const totalSec = Math.floor(totalCs / 100);
+  const sec = totalSec % 60;
+  const min = Math.floor(totalSec / 60);
+  return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
 }
 
 const shellEl = document.getElementById("game-shell")!;
@@ -53,12 +88,22 @@ const endEl = document.getElementById("overlay-end")!;
 const touchEl = document.getElementById("touch-controls")!;
 
 const lanternsEl = document.getElementById("hud-lanterns")!;
+const timerEl = document.getElementById("hud-timer")!;
 const scoreEl = document.getElementById("hud-score")!;
+const comboEl = document.getElementById("hud-combo")!;
 const hullEl = document.getElementById("hud-hull")!;
 const boostFillEl = document.getElementById("hud-boost-fill")!;
 const toastEl = document.getElementById("hud-toast")!;
+const muteBtnEl = document.getElementById("btn-mute")!;
+const muteWavesEl = document.getElementById("mute-waves") as SVGElement | null;
+const muteSlashEl = document.getElementById("mute-slash") as SVGElement | null;
+
 const endEyebrowEl = document.getElementById("end-eyebrow")!;
 const endTitleEl = document.getElementById("end-title")!;
+const endGradeEl = document.getElementById("end-grade")!;
+const endTimeEl = document.getElementById("end-time")!;
+const endCoinsEl = document.getElementById("end-coins")!;
+const endDeathsEl = document.getElementById("end-deaths")!;
 const endStatsEl = document.getElementById("end-stats")!;
 
 let toastTimer: number | undefined;
@@ -67,6 +112,14 @@ function showToast(msg: string): void {
   toastEl.hidden = false;
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, 1400);
+}
+
+function syncMuteUI(): void {
+  const muted = audio.isMuted();
+  muteBtnEl.dataset.muted = String(muted);
+  muteBtnEl.setAttribute("aria-pressed", String(muted));
+  if (muteWavesEl) muteWavesEl.style.display = muted ? "none" : "";
+  if (muteSlashEl) muteSlashEl.style.display = muted ? "" : "none";
 }
 
 function syncUI(): void {
@@ -79,18 +132,36 @@ function syncUI(): void {
   touchEl.hidden = !(s.phase === "playing" && (window.innerWidth <= 768 || navigator.maxTouchPoints > 0));
 
   lanternsEl.textContent = `${s.lanternsCollected} / ${s.totalLanterns}`;
+  timerEl.textContent = formatSpeedrunTime(s.speedrunMs);
   scoreEl.textContent = String(s.score);
+  if (s.combo > 1) {
+    comboEl.textContent = `×${s.combo}`;
+    comboEl.hidden = false;
+  } else {
+    comboEl.hidden = true;
+  }
   hullEl.textContent = "♥".repeat(s.hull) + "♡".repeat(Math.max(0, s.maxHull - s.hull));
-  boostFillEl.style.width = `${sim.boostCharge * 100}%`;
+  boostFillEl.style.width = `${Math.round(sim.boostCharge * 100)}%`;
 
   if (s.phase === "cleared") {
-    endEyebrowEl.textContent = "BELL TOWER REACHED";
-    endTitleEl.textContent = "敲响月光钟楼";
-    endStatsEl.textContent = `最终得分 ${s.score} · 收集 ${s.lanternsCollected}/${s.totalLanterns} 盏纸灯笼`;
+    const grade = s.grade ?? "B";
+    endEyebrowEl.textContent = "PORTAL BREACHED // SPEEDRUN CLEAR";
+    endTitleEl.textContent = "冲破霓虹传送门";
+    endGradeEl.textContent = grade;
+    endGradeEl.dataset.grade = grade;
+    endTimeEl.textContent = formatSpeedrunTime(s.speedrunMs);
+    endCoinsEl.textContent = `${s.lanternsCollected} / ${s.totalLanterns}`;
+    endDeathsEl.textContent = String(s.deaths);
+    endStatsEl.textContent = `最终得分 ${s.score} · 评级 ${grade} 级 — 按 R 立即刷新个人速通纪录！`;
   } else if (s.phase === "failed") {
-    endEyebrowEl.textContent = "ROOFTOP FALL";
-    endTitleEl.textContent = "夜跑体力耗尽";
-    endStatsEl.textContent = `本局得分 ${s.score} · 收集 ${s.lanternsCollected}/${s.totalLanterns} 盏纸灯笼，调整节奏再来！`;
+    endEyebrowEl.textContent = "SIGNAL LOST // RETRY";
+    endTitleEl.textContent = "护盾耗尽 · 连接中断";
+    endGradeEl.textContent = "F";
+    endGradeEl.dataset.grade = "F";
+    endTimeEl.textContent = formatSpeedrunTime(s.speedrunMs);
+    endCoinsEl.textContent = `${s.lanternsCollected} / ${s.totalLanterns}`;
+    endDeathsEl.textContent = String(s.deaths);
+    endStatsEl.textContent = `本局得分 ${s.score} · 收集 ${s.lanternsCollected}/${s.totalLanterns} 枚数据星币，调整冲刺节奏再冲一局！`;
   }
 }
 
@@ -131,9 +202,14 @@ const phaserScene = new PixelDashScene(
 );
 
 if (backdropSlot) {
-  menuEl.style.backgroundImage = `linear-gradient(90deg, rgba(16, 18, 38, 0.85), rgba(16, 18, 38, 0.22)), url("./${backdropSlot.adoptedPath}")`;
-  menuEl.style.backgroundSize = "cover";
-  menuEl.style.backgroundPosition = "center";
+  menuEl.dataset.backdropHash = backdropSlot.adoptedHash;
+  // Let the live animated rain-soaked neon rooftop shine on the built-in procedural template,
+  // while immediately adopting any custom creator-generated poster from Assets Workshop.
+  if (backdropSlot.provenance?.source && backdropSlot.provenance.source !== "procedural") {
+    menuEl.style.backgroundImage = `linear-gradient(95deg, rgba(8, 10, 28, 0.88), rgba(14, 14, 42, 0.25)), url("./${backdropSlot.adoptedPath}")`;
+    menuEl.style.backgroundSize = "cover";
+    menuEl.style.backgroundPosition = "center";
+  }
 }
 
 const game = new Phaser.Game({
@@ -141,7 +217,7 @@ const game = new Phaser.Game({
   parent: "phaser-root",
   width: window.innerWidth,
   height: window.innerHeight,
-  backgroundColor: "#14182e",
+  backgroundColor: "#080a1c",
   pixelArt: true,
   scale: { mode: Phaser.Scale.RESIZE, autoCenter: Phaser.Scale.CENTER_BOTH },
   scene: [phaserScene],
@@ -170,18 +246,37 @@ const doRestart = () => {
 document.getElementById("btn-restart")!.addEventListener("click", doRestart);
 document.getElementById("btn-hud-restart")!.addEventListener("click", doRestart);
 
+const toggleMute = () => {
+  audio.unlock();
+  audio.setMuted(!audio.isMuted());
+  syncMuteUI();
+};
+muteBtnEl.addEventListener("click", (e) => {
+  (e.currentTarget as HTMLElement | null)?.blur();
+  toggleMute();
+});
+
 window.addEventListener("keydown", (e) => {
   audio.unlock();
-  if (e.code === "ArrowLeft" || e.code === "KeyA") { e.preventDefault(); input.left = true; }
-  if (e.code === "ArrowRight" || e.code === "KeyD") { e.preventDefault(); input.right = true; }
-  if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") {
+  if (e.code === "ArrowLeft" || e.code === "KeyA") { e.preventDefault(); keyState.left = true; }
+  if (e.code === "ArrowRight" || e.code === "KeyD") { e.preventDefault(); keyState.right = true; }
+  if (e.code === "ArrowDown" || e.code === "KeyS") { e.preventDefault(); keyState.down = true; }
+  if (e.code === "ArrowUp" || e.code === "KeyW") {
     e.preventDefault();
-    input.jump = true;
+    keyState.up = true;
     if (sim.state.phase === "menu") handleEvents(sim.start());
   }
-  if (e.code === "ShiftLeft" || e.code === "ShiftRight") {
+  if (e.code === "Space") {
+    e.preventDefault();
+    keyState.space = true;
+    if (sim.state.phase === "menu") handleEvents(sim.start());
+  }
+  if (e.code === "ShiftLeft" || e.code === "ShiftRight" || e.code === "KeyX" || e.code === "KeyK") {
     e.preventDefault();
     if (!e.repeat) queueDash();
+  }
+  if (e.code === "KeyM" && !e.repeat) {
+    toggleMute();
   }
   if (e.code === "KeyR" && sim.state.phase !== "menu") doRestart();
   if (sim.state.phase === "upgrade") {
@@ -189,16 +284,19 @@ window.addEventListener("keydown", (e) => {
     if (idx >= 0 && idx < DASH_UPGRADES.length) handleEvents(sim.selectUpgrade(DASH_UPGRADES[idx]!.id));
   }
 });
+
 window.addEventListener("keyup", (e) => {
-  if (e.code === "ArrowLeft" || e.code === "KeyA") input.left = false;
-  if (e.code === "ArrowRight" || e.code === "KeyD") input.right = false;
-  if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") input.jump = false;
+  if (e.code === "ArrowLeft" || e.code === "KeyA") keyState.left = false;
+  if (e.code === "ArrowRight" || e.code === "KeyD") keyState.right = false;
+  if (e.code === "ArrowDown" || e.code === "KeyS") keyState.down = false;
+  if (e.code === "ArrowUp" || e.code === "KeyW") keyState.up = false;
+  if (e.code === "Space") keyState.space = false;
 });
 
-function bindTouch(id: string, key: "left" | "right" | "jump"): void {
+function bindTouch(id: string, key: "touchLeft" | "touchRight" | "touchJump"): void {
   const el = document.getElementById(id)!;
-  const on = (e: Event) => { if (e.cancelable) e.preventDefault(); audio.unlock(); input[key] = true; };
-  const off = (e: Event) => { if (e.cancelable) e.preventDefault(); input[key] = false; };
+  const on = (e: Event) => { if (e.cancelable) e.preventDefault(); audio.unlock(); keyState[key] = true; };
+  const off = (e: Event) => { if (e.cancelable) e.preventDefault(); keyState[key] = false; };
   el.addEventListener("pointerdown", on);
   el.addEventListener("pointerup", off);
   el.addEventListener("pointercancel", off);
@@ -207,9 +305,10 @@ function bindTouch(id: string, key: "left" | "right" | "jump"): void {
   el.addEventListener("touchend", off, { passive: false });
   el.addEventListener("touchcancel", off, { passive: false });
 }
-bindTouch("touch-left", "left");
-bindTouch("touch-right", "right");
-bindTouch("touch-boost", "jump");
+bindTouch("touch-left", "touchLeft");
+bindTouch("touch-right", "touchRight");
+bindTouch("touch-boost", "touchJump");
+
 document.getElementById("touch-dash")!.addEventListener("pointerdown", (e) => {
   if (e.cancelable) e.preventDefault();
   audio.unlock();
@@ -218,6 +317,7 @@ document.getElementById("touch-dash")!.addEventListener("pointerdown", (e) => {
 
 window.addEventListener("blur", clearInputs);
 window.addEventListener("resize", () => syncUI());
+syncMuteUI();
 syncUI();
 
 initDormantPreviewBridge({
@@ -226,6 +326,7 @@ initDormantPreviewBridge({
   isReady: () => phaserScene.isSceneReady(),
   projectObjects: () => phaserScene.projectObjects(),
   setSelectedObjectId: (objectId) => phaserScene.setSelectedObjectId(objectId),
+  onObjectPropPatch: (objectId, patch) => phaserScene.applyObjectPropOverride(objectId, patch),
   clearInputs,
   suspendAudio: () => audio.suspendAll(),
   restartRun: (seed, autoPlay = true) => {
@@ -268,11 +369,14 @@ window.__PRESSMAKE__ = {
         playerY: Math.round(s.player.y * 10) / 10,
         upgradeCount: s.activeUpgradeIds.length,
         boostCharge: sim.boostCharge,
+        speedrunMs: s.speedrunMs,
+        deaths: s.deaths,
+        wallSliding: s.player.wallSlideDir !== 0,
         heroTextureLoaded: phaserScene.isHeroTextureLoaded(),
+        backdropAssetHash: backdropSlot?.adoptedHash ?? "",
         rendererType: game.renderer?.type === Phaser.WEBGL ? "webgl" : "canvas",
       },
       recentEvents: s.recentEvents.map((e) => e.event),
-      // Keep the v1 playtest hook compatible with existing runners.
       objects: phaserScene.projectObjects()
         .filter((object) => object.kind === "player" || object.screenBounds)
         .map(({ sceneId, objectId, label, kind, screenBounds }) => ({
@@ -293,10 +397,13 @@ window.__PRESSMAKE__ = {
       right: simInput?.right ?? held.right,
       jump: simInput?.jump ?? held.jump,
       dash: simInput?.dash ?? held.dash,
+      up: simInput?.up ?? held.up,
+      down: simInput?.down ?? held.down,
     };
     const count = Math.max(0, Math.min(600, Math.floor(ticks)));
     for (let i = 0; i < count; i++) {
       const evs = sim.step(merged);
+      phaserScene.syncAfterExternalStep();
       if (evs.length) {
         phaserScene.handleJuiceEvents(evs);
         handleEvents(evs);
