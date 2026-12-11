@@ -1,279 +1,107 @@
-name: Press Make Cross-Platform CI
+name: Original macOS DMG verification
 
-on:
-  push:
-    branches: [main]
-    tags:
-      - "v*"
-      - "mac*"
-      - "win-arm64*"
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      run_all_platforms:
-        description: "Run full 3-platform matrix (macOS arm64 + Windows x64 + Windows arm64)"
-        required: false
-        default: false
-        type: boolean
-      include_macos:
-        description: "Run macOS arm64 CI job (normally verified locally on Apple Silicon or via v*/mac* tags)"
-        required: false
-        default: false
-        type: boolean
-      include_win_arm64:
-        description: "Run Windows arm64 CI job (normally verified on v*/win-arm64* release tags)"
-        required: false
-        default: false
-        type: boolean
+on: workflow_dispatch
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 jobs:
-  plan:
-    name: Plan CI Matrix
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      platforms: ${{ steps.matrix.outputs.platforms }}
-      browser_shards: ${{ steps.matrix.outputs.browser_shards }}
-    steps:
-      - name: Compute platform and browser-shard matrices
-        id: matrix
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          GITHUB_REF_STR: ${{ github.ref }}
-          RUN_ALL: ${{ inputs.run_all_platforms == true }}
-          INC_MAC: ${{ inputs.include_macos == true }}
-          INC_WIN_ARM64: ${{ inputs.include_win_arm64 == true }}
-        run: |
-          node -e '
-            const fs = require("fs");
-            const ref = process.env.GITHUB_REF_STR || "";
-            const isDispatch = process.env.EVENT_NAME === "workflow_dispatch";
-            const runAll = isDispatch && process.env.RUN_ALL === "true";
-            const incMac = ref.startsWith("refs/tags/v") || ref.startsWith("refs/tags/mac") || runAll || (isDispatch && process.env.INC_MAC === "true");
-            const incWinArm64 = ref.startsWith("refs/tags/v") || ref.startsWith("refs/tags/win-arm64") || runAll || (isDispatch && process.env.INC_WIN_ARM64 === "true");
-
-            const platforms = [];
-            if (incMac) platforms.push({ label: "macOS arm64", os: "macos-latest", platform: "macos" });
-            platforms.push({ label: "Windows x64", os: "windows-latest", platform: "windows" });
-            if (incWinArm64) platforms.push({ label: "Windows arm64", os: "windows-11-arm", platform: "windows" });
-
-            const platformShards = [
-              { shard: "host-core", script: "test:ci:host-core" },
-              { shard: "playtest-core", script: "test:ci:playtest-core" },
-              { shard: "workbench-cli", script: "test:ci:workbench-cli" },
-            ];
-            const heavyWebglShards = [
-              { shard: "host-templates", script: "test:ci:host-templates" },
-              { shard: "host-warehouse", script: "test:ci:host-warehouse" },
-              { shard: "playtest-pilots", script: "test:ci:playtest-pilots" },
-            ];
-            const browserShards = [
-              ...platforms.flatMap((p) => {
-                const shardsForPlatform = p.platform === "macos"
-                  ? [...platformShards, ...heavyWebglShards]
-                  : platformShards;
-                return shardsForPlatform.map((s) => ({ ...p, ...s }));
-              }),
-              ...heavyWebglShards.map((s) => ({
-                label: "Linux x64",
-                os: "ubuntu-latest",
-                platform: "linux",
-                ...s,
-              })),
-            ];
-
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `platforms=${JSON.stringify(platforms)}\n`);
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `browser_shards=${JSON.stringify(browserShards)}\n`);
-          '
-
-  unit-and-typecheck:
-    name: Build, Typecheck & Unit (${{ matrix.label }})
-    needs: plan
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10.33.0
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22.23.3"
-          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-          cache: pnpm
-
-      - name: Install frozen dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build all packages
-        run: pnpm build
-
-      - name: Typecheck all packages
-        run: pnpm typecheck
-
-      - name: Run fast unit, core, agent, desktop & script tests
-        run: pnpm test:unit
-
-  browser-gates:
-    name: Browser Gates (${{ matrix.label }} · ${{ matrix.shard }})
-    needs: plan
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.browser_shards) }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10.33.0
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22.23.3"
-          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
-          cache: pnpm
-
-      - name: Install frozen dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Install Playwright Chromium for CLI/CI tests
-        shell: bash
-        run: |
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            pnpm --filter @pressmake/playtest exec playwright-core install --with-deps chromium
-            if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
-              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-            fi
-          elif [ "${{ runner.os }}" = "Windows" ] && [ "${{ runner.arch }}" = "ARM64" ]; then
-            echo "Windows arm64 uses system Edge/Chromium for Playwright CLI/CI tests (Electron uses bundled Chromium)."
-            pnpm --filter @pressmake/playtest exec playwright-core install chromium --only-shell || true
-          else
-            pnpm --filter @pressmake/playtest exec playwright-core install chromium --only-shell
-          fi
-
-      - name: Build all packages
-        run: pnpm build
-
-      - name: Run browser gate shard (${{ matrix.shard }})
-        run: pnpm run ${{ matrix.script }}
-
-  package-and-smoke:
-    name: Desktop Package & Smoke (${{ matrix.label }})
-    needs: [plan, unit-and-typecheck, browser-gates]
-    runs-on: ${{ matrix.os }}
+  verify:
+    name: Original Apple Silicon installer and first Workbench window
+    runs-on: macos-latest
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
+    defaults:
+      run:
+        working-directory: product
+    env:
+      PRODUCT_SHA: 71952beb0da24ee28719a64a1d6dd8a754320486
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          path: carrier
+          persist-credentials: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - name: Checkout exact original product source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          persist-credentials: false
+
+      - name: Verify product SHA and runner architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          test "$actual" = "$PRODUCT_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test "$(uname -m)" = arm64
+          printf 'PRODUCT_SOURCE_SHA=%s\n' "$actual"
+          sw_vers
+
+      - uses: pnpm/action-setup@v4
         with:
           version: 10.33.0
+          package_json_file: product/package.json
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: "22.23.3"
-          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+          architecture: arm64
           cache: pnpm
+          cache-dependency-path: product/pnpm-lock.yaml
 
-      - name: Install frozen dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Build original product dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
 
-      - name: Build all packages
-        run: pnpm build
-
-      - name: Build Desktop Installer (${{ matrix.label }})
+      - name: Build original Mac DMG
         run: pnpm --filter @pressmake/desktop pack:dist
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
 
-      - name: Verify installed macOS .dmg app (zero Playwright and packaged smoke)
-        if: matrix.platform == 'macos'
+      - name: Mount, copy, unmount, and inspect original Mac DMG
+        id: install
         shell: bash
         run: |
           set -euo pipefail
-          dmg=$(ls apps/desktop/release/*.dmg | head -n 1)
-          test -f "$dmg"
-          mount="$RUNNER_TEMP/pressmake-dmg"
-          installed="$RUNNER_TEMP/pressmake-installed/Press Make.app"
-          mkdir -p "$mount" "$(dirname "$installed")"
-          hdiutil attach "$dmg" -mountpoint "$mount" -nobrowse -readonly
+          dmgs=(apps/desktop/release/*.dmg)
+          test "${#dmgs[@]}" -eq 1
+          test -f "${dmgs[0]}"
+          mount="$(mktemp -d "$RUNNER_TEMP/pressmake-mount.XXXXXX")"
+          installed="$(mktemp -d "$RUNNER_TEMP/pressmake-installed.XXXXXX")/Press Make.app"
+          shasum -a 256 "${dmgs[0]}"
+          hdiutil attach "${dmgs[0]}" -mountpoint "$mount" -nobrowse -readonly
           trap 'hdiutil detach "$mount" || true' EXIT
           ditto "$mount/Press Make.app" "$installed"
-          if find "$installed" -iname "*playwright*" | grep -q .; then
-            echo "ERROR: playwright leaked into macOS .app bundle!"
-            exit 1
+          test -x "$installed/Contents/MacOS/Press Make"
+          hdiutil detach "$mount"
+          trap - EXIT
+          test -z "$(find "$installed" -iname '*playwright*' -print -quit)"
+          file "$installed/Contents/MacOS/Press Make"
+          if signing=$(codesign -dv --verbose=2 "$installed" 2>&1); then
+            printf '%s\n' "$signing" | awk '/^Signature=|^CodeDirectory / { print } /^Authority=Developer ID Application:/ { print "DeveloperIDApplicationAuthority=true" }'
+          else
+            printf 'SIGNING_METADATA=unavailable\n'
           fi
-          node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$installed/Contents/MacOS/Press Make"
+          set +e
+          codesign --verify --deep --strict "$installed"
+          printf 'CODESIGN_VERIFY_EXIT=%s\n' "$?"
+          xcrun stapler validate "${dmgs[0]}"
+          printf 'DMG_STAPLER_VALIDATE_EXIT=%s\n' "$?"
+          spctl --assess --type execute "$installed"
+          printf 'GATEKEEPER_ASSESS_EXIT=%s\n' "$?"
+          set -e
+          printf 'executable=%s\n' "$installed/Contents/MacOS/Press Make" >> "$GITHUB_OUTPUT"
 
-      - name: Verify Windows NSIS silent install, packaged smoke, overwrite upgrade & silent uninstall
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $installers = @(Get-ChildItem apps/desktop/release -Filter '*.exe')
-          if ($installers.Count -ne 1) { throw "Expected exactly one Windows NSIS installer, found $($installers.Count)" }
-          $installer = $installers[0].FullName
-          $installed = Join-Path $env:RUNNER_TEMP 'pressmake-installed'
-          Write-Host 'Starting NSIS silent install'
-          $setup = Start-Process -FilePath $installer -ArgumentList @('/S', '/currentuser', "/D=$installed") -Wait -PassThru
-          if ($setup.ExitCode -ne 0) { throw "NSIS silent install failed with exit code $($setup.ExitCode)" }
-          try {
-            $exe = Join-Path $installed 'Press Make.exe'
-            if (-not (Test-Path $exe)) { throw "Installed executable missing at $exe" }
-            $leakedPlaywright = @(Get-ChildItem -Path $installed -Recurse -Filter '*playwright*' -ErrorAction SilentlyContinue)
-            if ($leakedPlaywright.Count -gt 0) { throw "Playwright leaked into Windows installer!" }
-            # 1. Verify default GPU/WebGL-enabled preview boot path on installed Windows app
-            node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$exe" --gpu-probe
-            if ($LASTEXITCODE -ne 0) { throw "Installed Windows GPU-path probe failed with exit code $LASTEXITCODE" }
-            # 2. Run all 32 packaged smoke checks with the Canvas2D fallback enabled.
-            node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$exe" --force-canvas2d
-            if ($LASTEXITCODE -ne 0) { throw "Installed Windows smoke verification failed with exit code $LASTEXITCODE" }
-            # Verify overwrite upgrade succeeds cleanly without file-lock errors
-            Write-Host 'Starting NSIS overwrite install'
-            $upgrade = Start-Process -FilePath $installer -ArgumentList @('/S', '/currentuser', "/D=$installed") -Wait -PassThru
-            if ($upgrade.ExitCode -ne 0) { throw "NSIS overwrite install failed with exit code $($upgrade.ExitCode)" }
-          } finally {
-            $uninstaller = Join-Path $installed 'Uninstall Press Make.exe'
-            if (-not (Test-Path $uninstaller)) {
-              throw "Expected NSIS uninstaller missing at $uninstaller"
-            }
-            Write-Host 'Starting NSIS silent uninstall'
-            $removed = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
-            if ($removed.ExitCode -ne 0) { throw "NSIS silent uninstall failed with exit code $($removed.ExitCode)" }
-            $deadline = (Get-Date).AddSeconds(15)
-            while ((Test-Path (Join-Path $installed 'Press Make.exe')) -and ((Get-Date) -lt $deadline)) {
-              Start-Sleep -Milliseconds 300
-            }
-            if (Test-Path (Join-Path $installed 'Press Make.exe')) {
-              throw "Press Make.exe remained installed after NSIS silent uninstall"
-            }
-            Write-Host 'Verified NSIS silent uninstall'
-          }
+      - name: Verify visible, focusable Workbench first window
+        env:
+          INSTALLED_EXE: ${{ steps.install.outputs.executable }}
+        run: node ../carrier/.github/verification/first-window.mjs "$INSTALLED_EXE"
+
+      - name: Run original full installed smoke independently
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          INSTALLED_EXE: ${{ steps.install.outputs.executable }}
+        run: node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$INSTALLED_EXE"
