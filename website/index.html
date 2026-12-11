@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Press Make — 本地优先的开源 AI 游戏工作室</title>
+  <meta name="description" content="在同一个桌面窗口里，用你自己的 AI 创作、舞台圈改、自动试玩并发布 Phaser 2D、Three.js 3D 与 Godot 4 游戏。Apache 2.0 开源。" />
+  <meta property="og:title" content="Press Make — 本地优先的开源 AI 游戏工作室" />
+  <meta property="og:description" content="在活舞台上直接圈选修改、双轨自动试玩护航、13 款精选世界与全渠道一键发布。" />
+  <meta property="og:image" content="./assets/brand/pressmake-banner-1200x400.png" />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="./assets/brand/pressmake-favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- ====================================================================== -->
+  <!-- Minimal Top Navigation                                                 -->
+  <!-- ====================================================================== -->
+  <header class="nav">
+    <div class="wrap nav-in">
+      <a class="brand" href="#top">
+        <img src="./assets/brand/pressmake-icon.svg" alt="Press Make" />
+        <span>Press Make</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#workbench" data-i18n="nav.workflow">工作方式</a>
+        <a href="#worlds" data-i18n="nav.worlds">13 款世界</a>
+        <a href="#ecosystem" data-i18n="nav.ecosystem">引擎与生态</a>
+        <a href="#developers" data-i18n="nav.developers">MCP / CLI</a>
+      </nav>
+
+      <div class="nav-end">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button type="button" class="active" data-lang="zh">中</button>
+          <button type="button" data-lang="en">EN</button>
+        </div>
+
+        <a class="nav-gh" href="https://github.com/kf953741/press-make" target="_blank" rel="noopener noreferrer" aria-label="GitHub">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.53 2.87 8.37 6.84 9.73.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.46-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.37-2.22-.26-4.55-1.14-4.55-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.31.1-2.73 0 0 .84-.28 2.75 1.05A9.3 9.3 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.42.2 2.47.1 2.73.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"/>
+          </svg>
+        </a>
+
+        <button type="button" class="btn-solid" data-dl-primary data-i18n="nav.download">下载</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- ==================================================================== -->
+    <!-- HERO: LEFT-ALIGNED AUTHORITY + 2x2 LIVING STUDIO BENTO               -->
+    <!-- ==================================================================== -->
+    <section class="hero">
+      <div class="wrap">
+        <div class="hero-head">
+          <h1 class="hero-h1" data-i18n="hero.titleMain">本地优先的 AI 游戏工作室。</h1>
+          <p class="hero-lead">
+            <span data-i18n="hero.lead1">在活生生的游戏舞台上暂停圈改、拖滑条调手感、双轨自动试玩护航。</span>
+            <span data-i18n="hero.lead2">一个窗口驾驭 Phaser 2D、Three.js 3D 与 Godot 4，接入你自己的 AI。</span>
+          </p>
+
+          <div class="hero-actions">
+            <div class="btn-split">
+              <button type="button" class="btn-split-main" data-dl-primary>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5"/><path d="M4 19h16"/>
+                </svg>
+                <span data-primary-dl-label data-i18n="hero.dlMacArm">下载 macOS 版</span>
+              </button>
+              <button type="button" class="btn-split-caret" aria-label="Choose platform">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div class="split-menu" hidden>
+                <button type="button" data-dl-key="macArm64">
+                  <span><strong>macOS (Apple Silicon)</strong><small>M1–M4 · .dmg</small></span>
+                  <span class="tag-sys" data-sys-badge="macArm64" hidden>当前系统</span>
+                </button>
+                <button type="button" data-dl-key="macX64">
+                  <span><strong>macOS (Intel)</strong><small>x64 · .dmg</small></span>
+                  <span class="tag-sys" data-sys-badge="macX64" hidden>当前系统</span>
+                </button>
+                <button type="button" data-dl-key="winX64">
+                  <span><strong>Windows (64-bit)</strong><small>NSIS · .exe</small></span>
+                  <span class="tag-sys" data-sys-badge="winX64" hidden>当前系统</span>
+                </button>
+                <button type="button" data-dl-key="winArm64">
+                  <span><strong>Windows (ARM64)</strong><small>NSIS · .exe</small></span>
+                </button>
+              </div>
+            </div>
+
+            <a class="btn-ghost" href="https://github.com/kf953741/press-make" target="_blank" rel="noopener noreferrer">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.53 2.87 8.37 6.84 9.73.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.46-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.37-2.22-.26-4.55-1.14-4.55-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.31.1-2.73 0 0 .84-.28 2.75 1.05A9.3 9.3 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.42.2 2.47.1 2.73.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"/>
+              </svg>
+              <span data-i18n="hero.github">GitHub</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- 2x2 Visual Studio Bento -->
+        <div class="bento-grid">
+          <!-- Card 1: Stage Direct + Floating Composer -->
+          <div class="bento-item">
+            <div class="bento-surface">
+              <img class="bento-stage-bg" src="./assets/covers/tpl-toy-warehouse-night-race.webp" alt="Toy Warehouse Night Race 3D stage" />
+              <div class="bento-hud-pill"><i></i> v2 · 60 FPS</div>
+              <svg class="bento-stage-circle" viewBox="0 0 220 140" fill="none" aria-hidden="true">
+                <ellipse cx="110" cy="70" rx="94" ry="54" stroke="#FFD43B" stroke-width="3.2" stroke-linecap="round" transform="rotate(-5 110 70)"/>
+              </svg>
+              <div class="bento-composer-float">
+                <p data-i18n="hero.bentoPrompt">把夜间赛道加上金色晚霞反射，强化出弯漂移粒子与镜头跟拍。</p>
+                <div class="bento-composer-bar">
+                  <span class="mono">+ &nbsp;◯ kart_player</span>
+                  <div style="display:flex;align-items:center;gap:10px">
+                    <span>Claude Code</span>
+                    <span class="bento-send-dot" aria-hidden="true">↑</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="bento-caption">
+              <h3 data-i18n="hero.bento1Title">舞台直改</h3>
+              <p data-i18n="hero.bento1Desc">暂停任意画面用黄笔圈出想改的地方，拖实时手感滑条，改完当下试玩。</p>
+            </div>
+          </div>
+
+          <!-- Card 2: Dotted Asset Canvas + Selection Handles + Style Bible -->
+          <div class="bento-item">
+            <div class="bento-surface bento-canvas">
+              <div class="canvas-node-main">
+                <span class="canvas-node-label">Reedlight · 3D scene</span>
+                <span class="handle tl"></span><span class="handle tr"></span>
+                <span class="handle bl"></span><span class="handle br"></span>
+                <img src="./assets/covers/tpl-reedlight-post.webp" alt="Reedlight Post 3D asset reference" />
+              </div>
+
+              <div class="canvas-node-sm">
+                <img src="./assets/covers/tpl-cozy-garden.webp" alt="Cozy Garden 2D sprite scene" />
+              </div>
+
+              <button type="button" class="canvas-audio-chip" id="bentoAudioChip">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h3l2-6 4 12 3-8 2 2h6"/></svg>
+                <span>SFX Synth · ▶</span>
+              </button>
+
+              <div class="canvas-doc-card">
+                <small>STYLE BIBLE</small>
+                <strong data-i18n="hero.bentoCanvasNote">风格圣经 · Style Bible</strong>
+                <p data-i18n="hero.bentoCanvasBody">温暖手绘光影、高对比轮廓、流畅 3C 手感。所有 2D/3D 素材自动对齐同一世界观。</p>
+              </div>
+            </div>
+            <div class="bento-caption">
+              <h3 data-i18n="hero.bento2Title">内置素材工坊</h3>
+              <p data-i18n="hero.bento2Desc">抠图、像素网格修复、.glb 3D 异步生成与 WebGL 转台、离线音效与 Gemini TTS。</p>
+            </div>
+          </div>
+
+          <!-- Card 3: Interactive Engines & Plugins Toggles -->
+          <div class="bento-item">
+            <div class="bento-surface bento-toggles">
+              <div class="bento-inner-title" data-i18n="hero.bentoEnginesHead">引擎与工作流</div>
+
+              <div class="toggle-row on" role="switch" aria-checked="true" tabindex="0">
+                <div class="toggle-left">
+                  <div class="toggle-ico">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 3 8v8l9 5 9-5V8l-9-5Z"/><path d="M12 12 3 8M12 12l9-4M12 12v9"/></svg>
+                  </div>
+                  <div><strong>Three.js 3D &amp; Phaser 2D</strong><span>Out of the box · 10 curated worlds</span></div>
+                </div>
+                <span class="ios-switch" aria-hidden="true"></span>
+              </div>
+
+              <div class="toggle-row" role="switch" aria-checked="false" tabindex="0">
+                <div class="toggle-left">
+                  <div class="toggle-ico">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8"/><circle cx="9.5" cy="11" r="1.2" fill="currentColor"/><circle cx="14.5" cy="11" r="1.2" fill="currentColor"/><path d="M9 15h6"/></svg>
+                  </div>
+                  <div><strong>Godot 4</strong><span>Optional plugin · 4.3+ / 4.7+ two-way sync</span></div>
+                </div>
+                <span class="ios-switch" aria-hidden="true"></span>
+              </div>
+
+              <div class="toggle-row on" role="switch" aria-checked="true" tabindex="0">
+                <div class="toggle-left">
+                  <div class="toggle-ico">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="13" cy="13" r="5"/><circle cx="13" cy="13" r="2"/><path d="M4 13h4M6 8l4 2"/></svg>
+                  </div>
+                  <div><strong>Blender &amp; .glb Pipeline</strong><span>Voxa3D · Tripo · Meshy · WebGL Turntable</span></div>
+                </div>
+                <span class="ios-switch" aria-hidden="true"></span>
+              </div>
+
+              <div class="toggle-row on" role="switch" aria-checked="true" tabindex="0">
+                <div class="toggle-left">
+                  <div class="toggle-ico">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                  </div>
+                  <div><strong>Local MCP Server</strong><span>16 built-in tools for external agents</span></div>
+                </div>
+                <span class="ios-switch" aria-hidden="true"></span>
+              </div>
+            </div>
+            <div class="bento-caption">
+              <h3 data-i18n="hero.bento3Title">引擎与插件</h3>
+              <p data-i18n="hero.bento3Desc">Phaser 2D 与 Three.js 3D 开箱即用，按需启用 Godot 4 双向同步与本地 MCP。</p>
+            </div>
+          </div>
+
+          <!-- Card 4: Publish Game Interactive Panel -->
+          <div class="bento-item">
+            <div class="bento-surface bento-publish">
+              <div class="bento-inner-title" data-i18n="hero.bentoPublishHead">发布与导出</div>
+
+              <img class="pub-cover-main" id="bentoPubMain" src="./assets/covers/tpl-reedlight-post.webp" alt="Publish cover preview" />
+
+              <div class="pub-thumbs">
+                <button type="button" class="pub-thumb active" data-src="./assets/covers/tpl-reedlight-post.webp" data-name="Reedlight Post">
+                  <img src="./assets/covers/tpl-reedlight-post.webp" alt="Reedlight Post" />
+                </button>
+                <button type="button" class="pub-thumb" data-src="./assets/covers/tpl-toy-warehouse-night-race.webp" data-name="Toy Warehouse Night Race">
+                  <img src="./assets/covers/tpl-toy-warehouse-night-race.webp" alt="Toy Warehouse Night Race" />
+                </button>
+                <button type="button" class="pub-thumb" data-src="./assets/covers/tpl-sand-kite-rescue.webp" data-name="Sand Kite Rescue">
+                  <img src="./assets/covers/tpl-sand-kite-rescue.webp" alt="Sand Kite Rescue" />
+                </button>
+              </div>
+
+              <div class="pub-input-row">
+                <span id="bentoPubName">Reedlight Post</span>
+                <span class="mono" style="font-size:11px;color:var(--sage)">● play.bigsmart.cc</span>
+              </div>
+
+              <div class="pub-targets-mini">
+                <span>Cloudflare · itch.io · WeChat · 9 Playable Ads</span>
+                <span>30 fps MP4</span>
+              </div>
+            </div>
+            <div class="bento-caption">
+              <h3 data-i18n="hero.bento4Title">发布与商业导出</h3>
+              <p data-i18n="hero.bento4Desc">云端一键上线、itch.io、离线单文件 HTML、30 fps 预告片与 9 大试玩广告格式。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Monochrome Model & Agent Strip -->
+    <div class="wrap">
+      <div class="model-strip">
+        <div class="model-strip-label" data-i18n="hero.modelsLabel">常用的模型与本地 Agent，这里都能用</div>
+        <div class="model-strip-row">
+          <span class="model-brand">Claude Code</span>
+          <span class="model-brand">Codex CLI</span>
+          <span class="model-brand">Antigravity</span>
+          <span class="model-brand">OpenAI</span>
+          <span class="model-brand">Anthropic</span>
+          <span class="model-brand">Gemini</span>
+          <span class="model-brand">DeepSeek</span>
+          <span class="model-brand">OpenRouter</span>
+          <span class="model-brand">Ollama</span>
+        </div>
+      </div>
+      <div class="divider"></div>
+    </div>
+
+    <!-- ==================================================================== -->
+    <!-- CHAPTER 1: INTERACTIVE PRESS MAKE QUIET WORKBENCH WINDOW             -->
+    <!-- ==================================================================== -->
+    <section class="section" id="workbench">
+      <div class="wrap">
+        <h2 class="two-tone">
+          <span data-i18n="workbench.titleWhite">一款游戏，</span><br />
+          <span class="muted" data-i18n="workbench.titleMuted">从舞台圈改到发布。</span>
+        </h2>
+
+        <div class="wb-shell">
+          <div class="wb-bar">
+            <div class="wb-tabs" role="tablist">
+              <button type="button" class="wb-tab active" data-wb-tab="game" data-i18n="workbench.tabGame">舞台预览</button>
+              <button type="button" class="wb-tab" data-wb-tab="sliders" data-i18n="workbench.tabSliders">手感滑条</button>
+              <button type="button" class="wb-tab" data-wb-tab="code">
+                <span data-i18n="workbench.tabCode">代码 Diff</span>
+                <span class="wb-kbd">⌘⇧D</span>
+              </button>
+            </div>
+
+            <div class="wb-tabs">
+              <button type="button" class="wb-tab active" id="wbCircleBtn">
+                <span style="color:var(--yellow)">◯</span>
+                <span data-i18n="workbench.circleBtn">圈选舞台</span>
+              </button>
+              <button type="button" class="wb-tab" id="wbQrBtn">
+                <span data-i18n="workbench.qrBtn">手机扫码</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="wb-workspace">
+            <!-- Left Authentic Quiet Workbench Stream / Sliders / Code Pane -->
+            <div class="wb-left">
+              <div style="display:flex;flex-direction:column;gap:16px">
+                <div class="wb-proj-switcher" role="group" aria-label="Switch demo game">
+                  <button type="button" class="wb-proj-chip active">
+                    <img src="./assets/covers/tpl-toy-warehouse-night-race.webp" alt="" />
+                    <span>玩具仓库夜赛</span>
+                  </button>
+                  <button type="button" class="wb-proj-chip">
+                    <img src="./assets/covers/tpl-reedlight-post.webp" alt="" />
+                    <span>苇灯邮航</span>
+                  </button>
+                  <button type="button" class="wb-proj-chip">
+                    <img src="./assets/covers/tpl-sand-kite-rescue.webp" alt="" />
+                    <span>沙海风筝救援</span>
+                  </button>
+                </div>
+
+                <!-- Tab 1: Creator Chat + Auto-Playtest Receipt -->
+                <div id="wbPaneGame" style="display:flex;flex-direction:column;gap:14px">
+                  <div class="wb-chat-bubble" id="wbPromptMsg">
+                    把玩具仓库改成热带黄昏赛道，保留漂移手感、检查点和真实排名。
+                  </div>
+                  <div class="wb-checks">
+                    <div><span class="ok">✓</span><span data-i18n="workbench.check1">独立副本构建完成（未触碰主舞台 v1）</span></div>
+                    <div><span class="ok">✓</span><span data-i18n="workbench.check2">桌面 1280×720 + 模拟手机触控试玩通过</span></div>
+                    <div><span class="ok">✓</span><span data-i18n="workbench.check3">已晋升为 v2 · 支持同种子 A/B 对比与秒回退</span></div>
+                  </div>
+                </div>
+
+                <!-- Tab 2: Real-Time Feel & Atmosphere Sliders -->
+                <div id="wbPaneSliders" class="wb-sliders-box" hidden>
+                  <div class="wb-slider-row">
+                    <div class="wb-slider-head">
+                      <span data-i18n="workbench.sliderWarmth">光影氛围</span>
+                      <span class="mono">60Hz</span>
+                    </div>
+                    <input type="range" id="wbSliderWarmth" min="20" max="100" value="55" />
+                  </div>
+                  <div class="wb-slider-row">
+                    <div class="wb-slider-head">
+                      <span data-i18n="workbench.sliderFov">镜头推进</span>
+                      <span class="mono">FOV</span>
+                    </div>
+                    <input type="range" id="wbSliderFov" min="100" max="118" value="100" />
+                  </div>
+                  <div class="wb-slider-row">
+                    <div class="wb-slider-head">
+                      <span data-i18n="workbench.sliderContrast">画面质感</span>
+                      <span class="mono">LOOK</span>
+                    </div>
+                    <input type="range" id="wbSliderContrast" min="85" max="125" value="100" />
+                  </div>
+                </div>
+
+                <!-- Tab 3: Developer Code Diff -->
+                <div id="wbPaneCode" hidden>
+                  <div class="wb-code-diff">
+                    <div style="color:var(--ink-3);margin-bottom:6px" id="wbDiffFile">stage/track-config.ts</div>
+                    <div>export const stageConfig = {</div>
+                    <div class="del" id="wbDiffOld">-   skyPreset: 'night-depot', driftBoost: 1.18,</div>
+                    <div class="add" id="wbDiffNew">+   skyPreset: 'sunset-amber', driftBoost: 1.32,</div>
+                    <div>};</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="wb-composer-mock">
+                <span data-i18n="workbench.inputHint">暂停任意画面圈选，或告诉 AI 下一步改动…</span>
+                <span class="mono" style="color:var(--ink-2)">⌘↵</span>
+              </div>
+            </div>
+
+            <!-- Right Real Game Stage -->
+            <div class="wb-right circled" id="wbStageRight">
+              <img class="wb-stage-photo" id="wbStagePhoto" src="./assets/covers/tpl-toy-warehouse-night-race.webp" alt="Press Make live game preview" />
+
+              <!-- Crisp Surgical Yellow Stage Circle Annotation -->
+              <svg class="wb-lasso-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                <ellipse id="wbLassoEllipse" cx="68" cy="52" rx="18" ry="17" fill="none" stroke="#FFD43B" stroke-width="0.75" stroke-linecap="round"/>
+              </svg>
+
+              <!-- LAN QR Phone Testing Popover -->
+              <div class="wb-qr-popover" id="wbQrPopover" hidden>
+                <div class="wb-qr-box" aria-hidden="true">
+                  <svg viewBox="0 0 25 25" fill="#14151A" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M1 1h7v7H1V1zm2 2v3h3V3H3zm14-2h7v7h-7V1zm2 2v3h3V3h-3zM1 17h7v7H1v-7zm2 2v3h3v-3H3zm7-16h2v2h-2V3zm3 0h2v4h-2V3zm-3 4h2v2h-2V7zm0 3h5v2h-5v-2zm6 0h2v2h-2v-2zm3 0h4v2h-4v-2zM1 10h2v2H1v-2zm3 0h4v2H4v-2zm-3 3h5v2H1v-2zm7 0h3v2H8v-2zm4 1h2v5h-2v-5zm3-1h2v2h-2v-2zm3 0h2v4h-2v-4zm3 2h2v3h-2v-3zm-11 2h2v2h-2v-2zm5 1h3v2h-3v-2zm4 1h3v4h-3v-4zm-9 2h4v2h-4v-2zm5 0h2v2h-2v-2z"/>
+                  </svg>
+                </div>
+                <div>
+                  <strong data-i18n="workbench.qrTitle">同一局域网手机扫码试玩</strong>
+                  <span data-i18n="workbench.qrSub">实时同步热更新，直接验证真实触控与 9:16 竖屏手感</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap"><div class="divider"></div></div>
+
+    <!-- ==================================================================== -->
+    <!-- CHAPTER 2: SIGNATURE STAGE-EDIT & DUAL-RAIL PLAYTEST SAFETY          -->
+    <!-- ==================================================================== -->
+    <section class="section">
+      <div class="wrap">
+        <h2 class="two-tone">
+          <span data-i18n="safety.titleWhite">改坏了？</span>
+          <span class="muted" data-i18n="safety.titleMuted">主舞台永远留着能玩的一版。</span>
+        </h2>
+
+        <div class="safety-grid">
+          <!-- Card 1: Press Make's Official Edit-a-Jump Diagram -->
+          <article class="safety-card">
+            <div class="safety-plate">
+              <img src="./assets/images/edit-a-jump.png" alt="Pause frame, circle ledge, replay jump" loading="lazy" />
+            </div>
+            <div class="safety-foot">
+              <h3 data-i18n="safety.leftTitle">直接在画面上圈着改</h3>
+              <p data-i18n="safety.leftDesc">跳不到对面平台？暂停游戏、圈出那块平台或点选实时场景树，让 AI 挪近后立刻再跳一次。</p>
+            </div>
+          </article>
+
+          <!-- Card 2: Interactive Dual-Rail Shadow Copy Simulator -->
+          <article class="safety-card">
+            <div class="safety-plate">
+              <div class="safety-plate-controls">
+                <button type="button" class="plate-btn" id="railBtnFail" data-i18n="safety.btnFail">模拟失败</button>
+                <button type="button" class="plate-btn" id="railBtnPass" data-i18n="safety.btnPass">模拟通过</button>
+              </div>
+              <svg viewBox="0 0 560 212" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Shadow Playtest Rail">
+                <line x1="90" y1="62" x2="466" y2="62" stroke="#14151A" stroke-width="4.5" stroke-linecap="round"/>
+                <path d="M 72 78 C 72 124 98 130 152 130 L 372 130 C 414 130 432 66 468 62" stroke="#14151A" stroke-width="3.6" stroke-linecap="round"/>
+                <path d="M 320 130 C 352 130 352 178 266 178 C 180 178 180 148 190 134" stroke="#6E6B62" stroke-width="2.6" stroke-dasharray="7 6" stroke-linecap="round"/>
+                <path d="M 184 142 L 190 132 L 198 139" stroke="#6E6B62" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+                <rect x="28" y="40" width="64" height="44" rx="10" fill="#14151A"/>
+                <text x="60" y="68" text-anchor="middle" fill="#FFFFFF" font-family="JetBrains Mono, monospace" font-size="17" font-weight="700">v1</text>
+
+                <g id="railV2" opacity="1">
+                  <rect x="466" y="40" width="66" height="44" rx="10" fill="#FFD43B" stroke="#14151A" stroke-width="2.6"/>
+                  <text x="499" y="68" text-anchor="middle" fill="#14151A" font-family="JetBrains Mono, monospace" font-size="17" font-weight="700">v2</text>
+                </g>
+
+                <circle cx="266" cy="178" r="14" fill="#F3F1E8" stroke="#6E6B62" stroke-width="2.4"/>
+                <path d="M261 173 L271 183 M271 173 L261 183" stroke="#14151A" stroke-width="2.4" stroke-linecap="round"/>
+
+                <circle cx="370" cy="130" r="15" fill="#F3F1E8" stroke="#14151A" stroke-width="2.6"/>
+                <path d="M363 130 L368 135 L378 124" stroke="#14151A" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+                <circle id="railDot" cx="72" cy="62" r="8" fill="#10B981" stroke="#F3F1E8" stroke-width="2.5" opacity="0"/>
+              </svg>
+            </div>
+            <div class="safety-foot">
+              <h3 data-i18n="safety.rightTitle">双轨自动试玩护航</h3>
+              <p data-i18n="safety.rightDesc">AI 改动先在独立副本编译并自动试玩桌面与模拟触控手机视口。没通过绝不覆盖 v1，通过才汇入 v2。</p>
+              <p class="safety-sim-note" id="railSimNote" data-i18n="safety.hintReady">点击右上按钮预览双轨隔离机制</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap"><div class="divider"></div></div>
+
+    <!-- ==================================================================== -->
+    <!-- CHAPTER 3: 13 CURATED PLAYABLE WORLDS GALLERY                        -->
+    <!-- ==================================================================== -->
+    <section class="section" id="worlds">
+      <div class="wrap">
+        <div class="worlds-head-row">
+          <h2 class="two-tone">
+            <span data-i18n="worlds.titleWhite">13 款可玩世界，</span><br />
+            <span class="muted" data-i18n="worlds.titleMuted">不接 AI 密钥也能先玩再改。</span>
+          </h2>
+
+          <div class="filter-bar" role="tablist" aria-label="Filter worlds">
+            <button type="button" class="active" data-filter="all" data-i18n="worlds.filterAll">全部 13</button>
+            <button type="button" data-filter="phaser-2d" data-i18n="worlds.filterPhaser">Phaser 2D</button>
+            <button type="button" data-filter="three-3d" data-i18n="worlds.filterThree">Three.js 3D</button>
+            <button type="button" data-filter="godot-4" data-i18n="worlds.filterGodot">Godot 4</button>
+          </div>
+        </div>
+
+        <div class="worlds-grid" id="worldsGrid"></div>
+
+        <div class="worlds-foot">
+          <span data-i18n="worlds.footerNote">另内置 3 个空白模板（Phaser 2D / Three.js 3D / Godot 4），下载后 60 秒内离线开玩。</span>
+          <a href="https://play.bigsmart.cc" target="_blank" rel="noopener noreferrer">
+            <span data-i18n="worlds.portalLink">去 PressMake Cloud 社区在线试玩</span> →
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap"><div class="divider"></div></div>
+
+    <!-- ==================================================================== -->
+    <!-- CHAPTER 4: 4-COLUMN ECOSYSTEM TILE WALL                              -->
+    <!-- ==================================================================== -->
+    <section class="section" id="ecosystem">
+      <div class="wrap">
+        <h2 class="two-tone">
+          <span data-i18n="eco.titleWhite">熟悉的工具，自己的模型，</span><br />
+          <span class="muted" data-i18n="eco.titleMuted">全都留在本机。</span>
+        </h2>
+
+        <div class="eco-group">
+          <div class="eco-cat-label" data-i18n="eco.cat1">引擎与素材工坊</div>
+          <div class="eco-tile-grid" id="ecoTiles1"></div>
+        </div>
+
+        <div class="eco-group">
+          <div class="eco-cat-label" data-i18n="eco.cat2">发布与商业投放</div>
+          <div class="eco-tile-grid" id="ecoTiles2"></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap"><div class="divider"></div></div>
+
+    <!-- ==================================================================== -->
+    <!-- CHAPTER 5: CLI & 16 LOCAL MCP TOOLS                                  -->
+    <!-- ==================================================================== -->
+    <section class="section" id="developers">
+      <div class="wrap">
+        <h2 class="two-tone">
+          <span data-i18n="dev.titleWhite">用你自己的 Agent，</span><br />
+          <span class="muted" data-i18n="dev.titleMuted">通过 CLI 与 16 项 MCP 驱动工作室。</span>
+        </h2>
+
+        <div class="dev-box">
+          <div class="dev-box-top">
+            <div class="dev-tabs" role="tablist">
+              <button type="button" class="dev-tab active" data-dev-tab="start" data-i18n="dev.tabStart">源码快速启动</button>
+              <button type="button" class="dev-tab" data-dev-tab="mcp" data-i18n="dev.tabMcp">16 项本地 MCP 工具</button>
+              <button type="button" class="dev-tab" data-dev-tab="cli" data-i18n="dev.tabCli">CLI 命令行</button>
+            </div>
+            <button type="button" class="btn-ghost" style="padding:5px 12px;font-size:12px" id="devCopyBtn" data-i18n="dev.copy">复制</button>
+          </div>
+          <div class="dev-box-body" id="devTerminalBody"></div>
+          <div class="dev-box-foot" data-i18n="dev.mcpNote">
+            在应用「设置 → 外部 Agent (MCP)」一键复制配置，支持 Claude Code、Codex CLI、Cursor、OpenCode 等任意客户端。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap"><div class="divider"></div></div>
+
+    <!-- ==================================================================== -->
+    <!-- CHAPTER 6: OPEN / LOCAL / BYO-AI TRUST ROW                           -->
+    <!-- ==================================================================== -->
+    <section class="section">
+      <div class="wrap">
+        <div class="trust-grid" id="trustGrid"></div>
+      </div>
+    </section>
+
+    <div class="wrap"><div class="divider"></div></div>
+
+    <!-- ==================================================================== -->
+    <!-- CHAPTER 7: MINIMAL FAQ ACCORDION                                     -->
+    <!-- ==================================================================== -->
+    <section class="section">
+      <div class="wrap">
+        <div class="faq-wrap">
+          <h2 class="two-tone" style="font-size:clamp(1.7rem,3vw,2.3rem)" data-i18n="faq.title">常见问题</h2>
+          <div class="faq-list" id="faqList"></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap"><div class="divider"></div></div>
+
+    <!-- ==================================================================== -->
+    <!-- CLOSING CTA                                                          -->
+    <!-- ==================================================================== -->
+    <section class="closing" id="download">
+      <div class="wrap">
+        <div class="closing-inner">
+          <h2 class="two-tone" style="font-size:clamp(2.3rem,5vw,3.8rem)">
+            <span data-i18n="cta.titleWhite">小想法，</span>
+            <span class="muted" data-i18n="cta.titleMuted">今天就能玩。</span>
+          </h2>
+          <p class="closing-sub" data-i18n="cta.sub">免费开源 (Apache 2.0) · macOS 与 Windows 桌面版 · 无需 API Key 即可开玩 13 款世界</p>
+          <div class="closing-btns">
+            <div class="btn-split">
+              <button type="button" class="btn-split-main" data-dl-primary>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5"/><path d="M4 19h16"/>
+                </svg>
+                <span data-primary-dl-label data-i18n="hero.dlMacArm">下载 macOS 版</span>
+              </button>
+              <button type="button" class="btn-split-caret" aria-label="Choose platform">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div class="split-menu" hidden>
+                <button type="button" data-dl-key="macArm64">
+                  <span><strong>macOS (Apple Silicon)</strong><small>M1–M4 · .dmg</small></span>
+                  <span class="tag-sys" data-sys-badge="macArm64" hidden>当前系统</span>
+                </button>
+                <button type="button" data-dl-key="macX64">
+                  <span><strong>macOS (Intel)</strong><small>x64 · .dmg</small></span>
+                  <span class="tag-sys" data-sys-badge="macX64" hidden>当前系统</span>
+                </button>
+                <button type="button" data-dl-key="winX64">
+                  <span><strong>Windows (64-bit)</strong><small>NSIS · .exe</small></span>
+                  <span class="tag-sys" data-sys-badge="winX64" hidden>当前系统</span>
+                </button>
+                <button type="button" data-dl-key="winArm64">
+                  <span><strong>Windows (ARM64)</strong><small>NSIS · .exe</small></span>
+                </button>
+              </div>
+            </div>
+
+            <button type="button" class="btn-ghost" id="closingCopySrcBtn" data-i18n="cta.srcBtn">从源码运行</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ====================================================================== -->
+  <!-- Quiet Minimal Footer                                                   -->
+  <!-- ====================================================================== -->
+  <footer class="footer">
+    <div class="wrap">
+      <div class="footer-grid">
+        <div>
+          <a class="brand" href="#top">
+            <img src="./assets/brand/pressmake-icon.svg" alt="Press Make" />
+            <span>Press Make</span>
+          </a>
+        </div>
+
+        <div class="footer-col">
+          <h4 data-i18n="footer.colProduct">产品</h4>
+          <ul>
+            <li><a href="#workbench" data-i18n="nav.workflow">工作方式</a></li>
+            <li><a href="#worlds" data-i18n="nav.worlds">13 款世界</a></li>
+            <li><a href="#ecosystem" data-i18n="nav.ecosystem">引擎与生态</a></li>
+            <li><a href="#developers" data-i18n="nav.developers">MCP / CLI</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4 data-i18n="footer.colDocs">文档</h4>
+          <ul>
+            <li><a href="https://github.com/kf953741/press-make/blob/main/docs/ARCHITECTURE-MVP.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.arch">架构设计</a></li>
+            <li><a href="https://github.com/kf953741/press-make/blob/main/docs/RELEASE-SIGNING.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.signing">签名与发布</a></li>
+            <li><a href="https://github.com/kf953741/press-make/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.contributing">参与贡献</a></li>
+            <li><a href="https://github.com/kf953741/press-make/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n="footer.license">Apache 2.0 协议</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4 data-i18n="footer.colCommunity">开源与社区</h4>
+          <ul>
+            <li><a href="https://github.com/kf953741/press-make" target="_blank" rel="noopener noreferrer">GitHub</a></li>
+            <li><a href="https://github.com/kf953741/press-make/releases" target="_blank" rel="noopener noreferrer">Releases</a></li>
+            <li><a href="https://play.bigsmart.cc" target="_blank" rel="noopener noreferrer" data-i18n="footer.portal">PressMake Cloud 试玩</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span data-i18n="footer.rights">Press Make · 基于 Apache License 2.0 开源</span>
+        <span class="mono">v0.1.0</span>
+      </div>
+    </div>
+  </footer>
+
+  <!-- World Remix Modal -->
+  <div class="modal-bg" id="worldModal" role="dialog" aria-modal="true" aria-labelledby="worldModalTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3 id="worldModalTitle">World</h3>
+        <button type="button" class="modal-x" data-close aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <img class="modal-img" id="worldModalImg" src="./assets/covers/tpl-toy-warehouse-night-race.webp" alt="World preview" />
+        <p id="worldModalDesc" style="margin:0;font-size:14px;color:var(--ink-2);line-height:1.6"></p>
+        <div class="modal-recipe">
+          <small id="worldModalRecipeLabel"></small>
+          <p id="worldModalRecipeText"></p>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:10px">
+          <button type="button" class="btn-ghost" style="padding:8px 14px;font-size:13px" id="worldModalCopyBtn"></button>
+          <button type="button" class="btn-solid" data-close data-dl-primary data-i18n="nav.download">下载</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Download Modal -->
+  <div class="modal-bg" id="downloadModal" role="dialog" aria-modal="true" aria-labelledby="dlModalTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div>
+          <h3 id="dlModalTitle" data-i18n="modal.dlTitle">下载 Press Make</h3>
+          <div class="mono" id="dlModalFile" style="font-size:11.5px;color:var(--ink-3);margin-top:2px"></div>
+        </div>
+        <button type="button" class="modal-x" data-close aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0;font-size:14px;color:var(--ink-2);line-height:1.65" data-i18n="modal.dlDesc">
+          Press Make v0.1.0 基于 Apache 2.0 开源。你可以前往 GitHub Releases 下载安装包，或直接复制下方命令一分钟从源码在本地启动。
+        </p>
+        <div class="modal-recipe">
+          <small>QUICK START FROM SOURCE</small>
+          <pre class="code-pre" style="font-size:12px">git clone https://github.com/kf953741/press-make.git
+cd press-make && pnpm install && pnpm build
+pnpm --filter @pressmake/desktop start</pre>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <a id="dlModalReleaseLink" class="btn-solid" style="flex:1;padding:10px 16px" href="https://github.com/kf953741/press-make/releases" target="_blank" rel="noopener noreferrer" data-i18n="modal.dlReleases">打开 GitHub Releases</a>
+          <button type="button" class="btn-ghost" id="dlModalCopyBtn" data-i18n="modal.dlCopyCmd">复制源码启动命令</button>
+        </div>
+        <p style="margin:0;font-size:12px;color:var(--ink-3);line-height:1.55" data-i18n="modal.dlNote">
+          自动试玩使用本机 Chromium 系浏览器；无需 AI 密钥即可体验全部 13 款内置世界、手感滑条与导出。
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="pmToast" role="status" aria-live="polite"></div>
+
+  <script src="./config.js"></script>
+  <script src="./i18n.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
