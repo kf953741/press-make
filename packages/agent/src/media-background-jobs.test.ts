@@ -374,4 +374,47 @@ describe("BackgroundMediaJobManager", () => {
       await manager.disposeAll();
     }
   });
+
+  it("propagates completed outcome mediaType onto MediaJobReadyNotice even when custom classifyOutcome omits it", async () => {
+    const manager = new BackgroundMediaJobManager();
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    try {
+      type Mp3Outcome =
+        | { outcome: "completed"; mediaType: string }
+        | ({ outcome: "pending" } & import("./media-background-jobs.js").BackgroundMediaJobSnapshot);
+      const pending = await manager.runOrAttach<Mp3Outcome>({
+        key: "job-mp3-notice",
+        projectId: "proj-mp3",
+        kind: "sfx",
+        operationId: "op-mp3-1",
+        provider: "elevenlabs",
+        model: "sound_generation",
+        outputPath: "assets/audio/boost.wav",
+        waitBudgetMs: 0,
+        start: async () => {
+          await gate;
+          return { outcome: "completed", mediaType: "audio/mpeg" };
+        },
+        makePending: (snap) => ({ outcome: "pending", ...snap }),
+        classifyOutcome: (res) => (res.outcome === "completed" ? { outcome: "completed" } : null),
+      });
+      expect(pending.outcome).toBe("pending");
+      finish();
+      await new Promise((r) => setTimeout(r, 25));
+      const notices = manager.drainNotices({ projectId: "proj-mp3" });
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({
+        operationId: "op-mp3-1",
+        outputPath: "assets/audio/boost.wav",
+        mediaType: "audio/mpeg",
+        outcome: "completed",
+      });
+    } finally {
+      finish();
+      await manager.disposeAll();
+    }
+  });
 });

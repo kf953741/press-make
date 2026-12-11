@@ -513,6 +513,167 @@ const playSessionSharedProps: Record<string, Record<string, unknown>> = {
   intervalMs: { type: "integer", minimum: 100, maximum: 1500 },
 };
 
+const LIBRARY_SEARCH_MAX_LIMIT = 50;
+
+function formatSchemaNumericRange(schema: Record<string, unknown>): string | undefined {
+  const min = typeof schema.minimum === "number" ? schema.minimum : undefined;
+  const max = typeof schema.maximum === "number" ? schema.maximum : undefined;
+  if (min !== undefined && max !== undefined) return `${min}–${max}`;
+  if (min !== undefined) return `>= ${min}`;
+  if (max !== undefined) return `<= ${max}`;
+  return undefined;
+}
+
+function descriptionMentionsBounds(description: string, schema: Record<string, unknown>): boolean {
+  const min = typeof schema.minimum === "number" ? String(schema.minimum) : undefined;
+  const max = typeof schema.maximum === "number" ? String(schema.maximum) : undefined;
+  if (min !== undefined && !description.includes(min)) return false;
+  if (max !== undefined && !description.includes(max)) return false;
+  return true;
+}
+
+function hasExplicitActionPrefix(description: string, action: string): boolean {
+  const idx = description.indexOf(":");
+  if (idx <= 0 || idx > 80) return false;
+  const prefix = description.slice(0, idx);
+  return prefix.includes(action);
+}
+
+function mergeUnifiedPropertySchemas(
+  entries: readonly { readonly action: string; readonly schema: Record<string, unknown> }[],
+): Record<string, unknown> {
+  if (entries.length === 1) {
+    return structuredClone(entries[0]!.schema);
+  }
+
+  const schemas = entries.map((e) => e.schema);
+  const rawTypes = schemas.map((s) => (typeof s.type === "string" ? s.type : undefined));
+  const uniqueTypes = Array.from(new Set(rawTypes));
+  const allNumeric =
+    uniqueTypes.length > 0 && uniqueTypes.every((t) => t === "integer" || t === "number");
+  const uniformType =
+    uniqueTypes.length === 1 && uniqueTypes[0] !== undefined
+      ? uniqueTypes[0]
+      : allNumeric
+        ? "number"
+        : undefined;
+
+  // Build concise, non-lossy description combining differing per-action docs and constraints.
+  const boundsDiffer =
+    new Set(
+      schemas.map(
+        (s) =>
+          `${String(s.minimum ?? "")}|${String(s.maximum ?? "")}|${String(s.minLength ?? "")}|${String(s.maxLength ?? "")}`,
+      ),
+    ).size > 1;
+  const enumsDiffer =
+    new Set(schemas.map((s) => (Array.isArray(s.enum) ? JSON.stringify(s.enum) : ""))).size > 1;
+
+  const groupedNotes = new Map<string, { actions: string[]; alreadyPrefixed: boolean }>();
+  for (const { action, schema } of entries) {
+    const rawDesc = typeof schema.description === "string" ? schema.description.trim() : "";
+    const rangeNote = boundsDiffer ? formatSchemaNumericRange(schema) : undefined;
+    const needsRange = Boolean(rangeNote && (!rawDesc || !descriptionMentionsBounds(rawDesc, schema)));
+    let note = rawDesc;
+    if (needsRange && rangeNote) {
+      note = note ? `${note} (${rangeNote})` : `range ${rangeNote}`;
+    }
+    if (!note && enumsDiffer && Array.isArray(schema.enum)) {
+      note = `allowed: ${(schema.enum as unknown[]).map(String).join("|")}`;
+    }
+    if (!note) continue;
+    const existingGroup = groupedNotes.get(note);
+    if (existingGroup) {
+      if (!existingGroup.actions.includes(action)) existingGroup.actions.push(action);
+    } else {
+      groupedNotes.set(note, {
+        actions: [action],
+        alreadyPrefixed: hasExplicitActionPrefix(note, action),
+      });
+    }
+  }
+
+  let mergedDescription: string | undefined;
+  if (groupedNotes.size === 1) {
+    const firstEntry = groupedNotes.entries().next();
+    if (!firstEntry.done) mergedDescription = firstEntry.value[0];
+  } else if (groupedNotes.size > 1) {
+    const parts: string[] = [];
+    for (const [note, group] of groupedNotes.entries()) {
+      if (group.alreadyPrefixed && group.actions.length === 1) {
+        parts.push(note);
+      } else if (group.alreadyPrefixed && group.actions.every((a) => hasExplicitActionPrefix(note, a))) {
+        parts.push(note);
+      } else {
+        parts.push(`${group.actions.join(" / ")}: ${note}`);
+      }
+    }
+    mergedDescription = parts.join(" | ");
+  }
+
+  if (!uniformType) {
+    const variants: Record<string, unknown>[] = [];
+    const seen = new Set<string>();
+    for (const schema of schemas) {
+      const cloned = structuredClone(schema);
+      const key = JSON.stringify(cloned);
+      if (!seen.has(key)) {
+        seen.add(key);
+        variants.push(cloned);
+      }
+    }
+    return {
+      anyOf: variants,
+      ...(mergedDescription ? { description: mergedDescription } : {}),
+    };
+  }
+
+  const merged: Record<string, unknown> = { type: uniformType };
+
+  // Union enum only when EVERY participating action defines an enum; otherwise leave unconstrained at top level.
+  if (schemas.every((s) => Array.isArray(s.enum))) {
+    merged.enum = Array.from(new Set(schemas.flatMap((s) => s.enum as unknown[])));
+  }
+
+  // Only propagate numeric/length/item bounds to the top-level merged schema when EVERY participating action
+  // defines that bound, using the widest envelope (min of mins, max of maxes) so no action is falsely rejected.
+  const propagateMin = (key: "minimum" | "minLength" | "minItems") => {
+    if (schemas.every((s) => typeof s[key] === "number")) {
+      merged[key] = Math.min(...schemas.map((s) => s[key] as number));
+    }
+  };
+  const propagateMax = (key: "maximum" | "maxLength" | "maxItems") => {
+    if (schemas.every((s) => typeof s[key] === "number")) {
+      merged[key] = Math.max(...schemas.map((s) => s[key] as number));
+    }
+  };
+  propagateMin("minimum");
+  propagateMax("maximum");
+  propagateMin("minLength");
+  propagateMax("maxLength");
+  propagateMin("minItems");
+  propagateMax("maxItems");
+
+  if (uniformType === "array") {
+    const firstWithItems = schemas.find((s) => s.items !== undefined);
+    if (firstWithItems) merged.items = structuredClone(firstWithItems.items);
+    if (schemas.every((s) => s.uniqueItems === true)) merged.uniqueItems = true;
+  } else if (uniformType === "object") {
+    const firstWithProps = schemas.find((s) => s.properties !== undefined);
+    if (firstWithProps) merged.properties = structuredClone(firstWithProps.properties);
+    if (schemas.some((s) => s.additionalProperties === true)) {
+      merged.additionalProperties = true;
+    } else if (schemas.every((s) => s.additionalProperties !== undefined)) {
+      merged.additionalProperties = structuredClone(schemas[0]!.additionalProperties);
+    }
+  }
+
+  if (mergedDescription) {
+    merged.description = mergedDescription;
+  }
+  return merged;
+}
+
 const UNIFIED_TOOL_ORDER: readonly QuarantinedUnifiedToolTarget[] = [
   "pressmake_context",
   "pressmake_asset",
@@ -672,30 +833,18 @@ export class OperationRegistry {
         },
       };
 
+      const propEntriesByKey = new Map<string, Array<{ action: string; schema: Record<string, unknown> }>>();
       for (const op of ops) {
+        const actionLabel = op.action ?? op.operationId;
         for (const [propKey, propSchema] of Object.entries(op.inputSchema.properties)) {
           if (propKey === "action") continue;
-          const existing = mergedProps[propKey];
-          if (!existing) {
-            mergedProps[propKey] = structuredClone(propSchema);
-          } else if (Array.isArray(existing.enum) && Array.isArray(propSchema.enum)) {
-            mergedProps[propKey] = {
-              ...existing,
-              enum: Array.from(new Set([...(existing.enum as unknown[]), ...(propSchema.enum as unknown[])])),
-            };
-          } else if (existing.type !== propSchema.type) {
-            const existingVariants = Array.isArray(existing.anyOf)
-              ? (existing.anyOf as Record<string, unknown>[])
-              : [existing];
-            const descParts = [existing.description, propSchema.description].filter(
-              (d): d is string => typeof d === "string" && d.trim().length > 0,
-            );
-            mergedProps[propKey] = {
-              anyOf: [...existingVariants, structuredClone(propSchema)],
-              ...(descParts.length > 0 ? { description: descParts.join(" | ") } : {}),
-            };
-          }
+          const list = propEntriesByKey.get(propKey) ?? [];
+          list.push({ action: actionLabel, schema: propSchema });
+          propEntriesByKey.set(propKey, list);
         }
+      }
+      for (const [propKey, entries] of propEntriesByKey.entries()) {
+        mergedProps[propKey] = mergeUnifiedPropertySchemas(entries);
       }
 
       const required: string[] = [];
@@ -1379,7 +1528,7 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
     idempotent: true,
     longRunning: false,
     description: "Search workspace and local asset libraries by query and kind.",
-    unifiedActionDoc: "`library_search` (search workspace & local libraries by query/kind)",
+    unifiedActionDoc: "`library_search` (search workspace & local libraries by query/kind/limit)",
     legacyDescription:
       "Search existing images, sprites, audio files, and 3D models in the workspace and local asset libraries.",
     inputSchema: {
@@ -1390,6 +1539,12 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
           type: "string",
           enum: ["all", "image", "audio", "model3d"],
           description: "library_search: asset kind filter (all|image|audio|model3d).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: LIBRARY_SEARCH_MAX_LIMIT,
+          description: `library_search: optional max results to return (1..${LIBRARY_SEARCH_MAX_LIMIT}).`,
         },
       },
     },
@@ -2337,12 +2492,16 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
       type: "object",
       properties: {
         prompt: { type: "string", description: "sfx / music: sound effect or music description." },
-        outputPath: { type: "string", description: "Workspace-relative .mp3, .wav, .ogg, .flac, or .m4a output path matching the returned format." },
+        outputPath: {
+          type: "string",
+          description:
+            "Workspace-relative .mp3, .wav, .ogg, .flac, or .m4a output path (prefer .mp3 for ElevenLabs; resume_media auto-aligns extension to returned format).",
+        },
         operationId: mediaOperationProperty,
         waitSeconds: mediaWaitSecondsProperty,
         providerId: { type: "string" },
         modelId: { type: "string" },
-        durationSec: { type: "number", minimum: 0.5, maximum: 30 },
+        durationSec: { type: "number", minimum: 0.5, maximum: 30, description: "Target SFX duration in seconds (0.5–30s)." },
         promptInfluence: { type: "number", minimum: 0, maximum: 1 },
         loop: { type: "boolean" },
         preset: { type: "string", enum: [...AUDIO_PRESETS] },
@@ -2374,12 +2533,16 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
       type: "object",
       properties: {
         prompt: { type: "string", description: "sfx / music: sound effect or music description." },
-        outputPath: { type: "string", description: "Workspace-relative .mp3, .wav, .ogg, .flac, or .m4a output path matching the returned format." },
+        outputPath: {
+          type: "string",
+          description:
+            "Workspace-relative .mp3, .wav, .ogg, .flac, or .m4a output path (prefer .mp3 for ElevenLabs; resume_media auto-aligns extension to returned format).",
+        },
         operationId: mediaOperationProperty,
         waitSeconds: mediaWaitSecondsProperty,
         providerId: { type: "string" },
         modelId: { type: "string" },
-        durationSec: { type: "number", minimum: 3, maximum: 180 },
+        durationSec: { type: "number", minimum: 3, maximum: 180, description: "Target music duration in seconds (3–180s)." },
         instrumental: { type: "boolean" },
         loop: { type: "boolean" },
       },
@@ -2410,7 +2573,7 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
       type: "object",
       properties: {
         text: { type: "string", description: "tts: spoken script text (1-4000 chars)." },
-        outputPath: { type: "string", description: "Workspace-relative .wav or .mp3 output path." },
+        outputPath: { type: "string", description: "Workspace-relative .wav or .mp3 output path (resume_media auto-aligns extension to returned format)." },
         operationId: mediaOperationProperty,
         waitSeconds: mediaWaitSecondsProperty,
         providerId: { type: "string" },

@@ -685,5 +685,82 @@ describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
         await legacyBridge.close();
       }
     });
+
+    it("merges shared unified tool properties without swallowing constraints or descriptions and accepts limit on library_search", () => {
+      const unifiedSpecs = DEFAULT_OPERATION_REGISTRY.buildUnifiedToolSpecs({
+        mode: "execute",
+        engineId: "three-3d",
+        callbacks: {
+          generateImage: async () => ({}),
+          generateSfx: async () => ({}),
+          generateMusic: async () => ({}),
+          generateTts: async () => ({}),
+          generateModel3d: async () => ({}),
+          resumeMediaOperation: async () => ({}),
+        },
+      });
+
+      const audioSpec = unifiedSpecs.find((s) => s.name === "pressmake_audio")!;
+      const audioProps = audioSpec.inputSchema.properties as Record<string, Record<string, unknown>>;
+      // durationSec merges procedural + sfx (0.5–30s) + music (3–180s) without falsely imposing hard bounds on procedural
+      expect(audioProps.durationSec?.type).toBe("number");
+      expect(audioProps.durationSec?.minimum).toBeUndefined();
+      expect(audioProps.durationSec?.maximum).toBeUndefined();
+      expect(String(audioProps.durationSec?.description ?? "")).toContain("0.5–30");
+      expect(String(audioProps.durationSec?.description ?? "")).toContain("3–180");
+
+      // outputPath preserves .wav (procedural), .mp3/.wav (sfx/music/tts), and auto-alignment info
+      const audioOutputDesc = String(audioProps.outputPath?.description ?? "");
+      expect(audioOutputDesc).toContain("procedural");
+      expect(audioOutputDesc).toContain(".wav");
+      expect(audioOutputDesc).toContain(".mp3");
+      expect(audioOutputDesc).toContain("auto-aligns");
+
+      // Per-action validation still enforces sfx 0.5..30s strictly
+      expect(
+        DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(audioSpec, "execute", {
+          action: "sfx",
+          prompt: "short click",
+          outputPath: "assets/audio/click.mp3",
+          durationSec: 0.45,
+        }),
+      ).toContain("/durationSec");
+
+      const assetSpec = unifiedSpecs.find((s) => s.name === "pressmake_asset")!;
+      const assetProps = assetSpec.inputSchema.properties as Record<string, Record<string, unknown>>;
+
+      // limit envelope widens across library_search (1..50) and search_pbr_materials (1..20)
+      expect(assetProps.limit?.type).toBe("integer");
+      expect(assetProps.limit?.minimum).toBe(1);
+      expect(assetProps.limit?.maximum).toBe(50);
+      expect(String(assetProps.limit?.description ?? "")).toContain("library_search");
+      expect(String(assetProps.limit?.description ?? "")).toContain("search_pbr_materials");
+
+      // library_search accepts limit 1..50 and rejects out-of-range
+      expect(
+        DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(assetSpec, "execute", {
+          action: "library_search",
+          query: "car",
+          limit: 10,
+        }),
+      ).toBeNull();
+      expect(
+        DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(assetSpec, "execute", {
+          action: "library_search",
+          limit: 51,
+        }),
+      ).toContain("/limit");
+
+      // maxTriangles widens across inflate_image_to_3d (min 12) and process_3d_actor (max 300000)
+      expect(assetProps.maxTriangles?.minimum).toBeLessThanOrEqual(100);
+      expect(assetProps.maxTriangles?.maximum).toBe(300000);
+      expect(String(assetProps.maxTriangles?.description ?? "")).toContain("inflate_image_to_3d");
+      expect(String(assetProps.maxTriangles?.description ?? "")).toContain("process_3d_actor");
+
+      // kind unions enums and preserves both library_search and resume_media descriptions
+      expect(assetProps.kind?.enum).toEqual(expect.arrayContaining(["all", "image", "audio", "model3d", "speech", "sfx", "music"]));
+      expect(String(assetProps.kind?.description ?? "")).toContain("library_search");
+      expect(String(assetProps.kind?.description ?? "")).toContain("resume_media");
+    });
   });
 });
