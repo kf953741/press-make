@@ -2,11 +2,12 @@
   "schemaVersion": 1,
   "gameTitle": "Gate Rush",
   "engineId": "phaser-2d",
-  "coreFantasy": "Steer a glowing blue pixel squad down a 9:16 neon highway, multiplying troops through +10 / x2 arithmetic gates and blasting enemy waves before storming the Boss Fortress.",
-  "coreLoop": "Steer left/right through paired math gates -> grow squad firepower -> gun down oncoming enemy wave blocks -> breach the final Boss Fortress",
+  "coreFantasy": "Lead an armored cyber-trooper phalanx down a 9:16 perspective neon skyway, shooting red arithmetic gates to charge and flip them into emerald/cyan army multipliers, detonating chain explosive barrels, upgrading squad firepower, and storming a giant multi-phase Cyber-Titan Boss.",
+  "coreLoop": "Slide left/right to shoot and charge arithmetic gates -> flip red hazard gates into positive buffs -> detonate explosive barrels and weapon crates to upgrade firepower -> shred oncoming enemy armor lines -> shatter the final Cyber-Titan Boss shield and claim victory",
   "keyChoices": [
-    "Instant mental math between paired left/right gates (e.g. +8 vs x2 or avoiding -5 red gates)",
-    "Timing Volley Boost surge to melt red enemy barricades before losing squad count"
+    "Focus fire to flip a shootable red gate (-4 -> +4) or lock in a safe +N / x2 multiplier lane",
+    "Detonate explosive red barrels near enemy formations for chain AoE clears vs grabbing golden weapon crates",
+    "Timing Overdrive Volley Surge and weaving around Boss plasma salvos during the final Cyber-Titan showdown"
   ],
   "lockedRules": [
     {
@@ -23,19 +24,19 @@
     }
   ],
   "visualDirection": {
-    "palette": ["#102042", "#38BDF8", "#2ED573", "#FF6374", "#FFE066"],
-    "camera": "9:16 vertical highway chase camera centered on the advancing squad",
+    "palette": ["#070F26", "#38BDF8", "#2ED573", "#FF6374", "#FFE066"],
+    "camera": "9:16 perspective elevated cyber-skyway chase camera locked to the advancing armored squad",
     "readabilityHierarchy": [
-      "Blue squad cluster & bold squad count badge",
-      "High-contrast green (+ / x) vs red (-) arithmetic gates",
-      "Red enemy barricades & final Boss Fortress HP bar",
-      "Dark slate neon-bordered vertical highway"
+      "Armored cyber-trooper spring-swarm phalanx & bold glowing squad count badge",
+      "High-contrast holographic green/cyan (+ / x) vs red (- / ÷) shootable arithmetic gates",
+      "Explosive red hazard barrels, golden weapon crates, animated crimson enemy squads & giant Cyber-Titan Boss",
+      "Perspective elevated neon highway deck framed by cyber-metropolis skyline"
     ],
-    "uiSafeZones": "Keep vertical lane clear; compact top HUD; touch buttons pinned to bottom corners.",
+    "uiSafeZones": "Keep vertical lane clear; compact top HUD with progress track; safe-area touch controls pinned to bottom corners.",
     "referenceAssetHashes": []
   },
   "audioDirection": {
-    "mood": "Upbeat arcade chime on green gate multiply, rapid blaster pops, celebratory fanfare on boss breach",
+    "mood": "Punchy rate-limited sci-fi blasters, ascending pentatonic gate-charge chimes, fiery barrel explosions, and triumphant boss-breach fanfare",
     "eventCues": ["objective_hit", "boost", "hazard_hit", "run_clear", "run_fail"]
   },
   "accessibility": {
