@@ -9,6 +9,7 @@ import {
   MODEL3D_TARGET_TEXTURE_SIZE,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
+  VOXA_HUMANOID_POSE_PROMPT_VERSION,
   type MediaJobCheckpoint,
   type MediaJobCollectionOptions,
   type MediaJobKind,
@@ -21,6 +22,7 @@ import {
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
 import {
+  assessGlbRuntimeIntake,
   classifyModel3dAssetTier,
   inspectGlbBufferAsync,
   inspectGlbTextures,
@@ -2982,6 +2984,7 @@ async function continueModel3dJob(
     | "pbr"
     | "targetPolycount"
     | "assetTier"
+    | "assetProfile"
     | "rig"
     | "animationPreset"
     | "animationPresets"
@@ -2997,8 +3000,8 @@ async function continueModel3dJob(
     return job.status === "completed" ? completedModel3d(opts, job, config) : currentJobResult(job, config);
   }
   const now = opts.nowImpl ?? Date.now;
-  const resolveEffectiveTargetPolycount = () =>
-    resolveModel3dTargetPolycount({
+  const resolveEffectiveTargetPolycount = () => {
+    const basePoly = resolveModel3dTargetPolycount({
       targetPolycount:
         job.checkpoint?.voxaExportPolycount ??
         settings.targetPolycount ??
@@ -3006,6 +3009,9 @@ async function continueModel3dJob(
       assetTier: settings.assetTier ?? job.collectionOptions?.assetTier,
       outputPath: job.collectionOptions?.outputPath,
     });
+    const maxGameCap = job.collectionOptions?.maxGameTriangles;
+    return maxGameCap !== undefined ? Math.min(basePoly, maxGameCap) : basePoly;
+  };
   const buildPollOptions = () => {
     const targetPolycount = resolveEffectiveTargetPolycount();
     const parsedExportStartedAt = job.checkpoint?.voxaExportStartedAt
@@ -3194,6 +3200,8 @@ async function continueModel3dJob(
         }
         throw downloadErr;
       }
+      const baseStaticArtifact = finalArtifact;
+      let rigAlreadyOptimized = false;
       let rigMeta: {
         rigged?: boolean;
         rigFallbackReason?: string;
@@ -3316,10 +3324,11 @@ async function continueModel3dJob(
             }
           }
 
+          const effectiveTargetPolycount = resolveEffectiveTargetPolycount();
           const rigResult = await rigCloudModel3dTask(config, {
             baseTaskId: providerJobId,
             jobId: job.jobId,
-            targetPolycount: resolveEffectiveTargetPolycount(),
+            targetPolycount: effectiveTargetPolycount,
             ...(sourceTriangleCount !== undefined ? { sourceTriangleCount } : {}),
             ...animationRigOptions(settings),
             ...(resumeState ? { resumeState } : {}),
@@ -3346,20 +3355,80 @@ async function continueModel3dJob(
           });
           if (rigResult.warning) rigWarning = rigResult.warning;
           if (rigResult.rigged && rigResult.artifact) {
-            finalArtifact = rigResult.artifact;
-            rigMeta = {
-              rigged: true,
-              ...(rigResult.animationPresetApplied ? { animationPresetApplied: rigResult.animationPresetApplied } : {}),
-              ...(rigResult.animationClipMap ? { animationClipMap: rigResult.animationClipMap } : {}),
-              ...(rigResult.checkTaskId ? { checkTaskId: rigResult.checkTaskId } : {}),
-              ...(rigResult.rigTaskId ? { rigTaskId: rigResult.rigTaskId } : {}),
-              ...(rigResult.animationTaskId ? { animationTaskId: rigResult.animationTaskId } : {}),
-              ...(rigResult.remeshTaskId ? { remeshTaskId: rigResult.remeshTaskId } : {}),
-              ...(rigResult.voxaModelId ? { voxaModelId: rigResult.voxaModelId } : {}),
-              rigInputGlbHash: inputGlbHash,
-              rigActionSetFingerprint: actionSetFingerprint,
-              rigSettledResultHash: rigResult.artifact.contentHash,
-            };
+            const rigOpt = await optimizeDownloadedModel3dArtifact(rigResult.artifact, {
+              targetPolycount: effectiveTargetPolycount,
+              ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+              ...(opts.skipLocalOptimization ? { skipLocalOptimization: true } : {}),
+              ...(signal ? { signal } : {}),
+            });
+            let acceptedRigArtifact = rigOpt.artifact;
+            let rigIntakeRejectedReason: string | undefined;
+            const effectiveProfile = settings.assetProfile ?? job.collectionOptions?.assetProfile;
+            if (
+              isFullGlbDocument(acceptedRigArtifact.bytes) &&
+              effectiveProfile === "animated-humanoid" &&
+              job.collectionOptions?.assetUsage !== "source"
+            ) {
+              try {
+                const rigBuf = Buffer.from(
+                  acceptedRigArtifact.bytes.buffer,
+                  acceptedRigArtifact.bytes.byteOffset,
+                  acceptedRigArtifact.bytes.byteLength,
+                );
+                const rigInspection = await inspectGlbBufferAsync(rigBuf, signal ? { signal } : {});
+                const resolvedTier = settings.assetTier ?? job.collectionOptions?.assetTier;
+                const rigIntake = assessGlbRuntimeIntake(rigBuf, {
+                  profile: "animated-humanoid",
+                  ...(resolvedTier !== undefined ? { assetTier: resolvedTier } : {}),
+                  maxTriangles: effectiveTargetPolycount,
+                  ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+                  ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+                  inspection: rigInspection,
+                });
+                if (rigIntake.status === "source-only") {
+                  rigIntakeRejectedReason = `Cloud-rigged GLB failed runtime intake (${rigIntake.issues.join(", ")}; ${rigIntake.actual.triangles} triangles vs ${rigIntake.budget.triangles} budget); fell back to static base GLB`;
+                }
+              } catch (intakeErr) {
+                signal?.throwIfAborted();
+                rigIntakeRejectedReason = `Cloud-rigged GLB failed runtime verification (${safeErrorMessage(intakeErr, config.apiKey, config.diagnosticSecrets)}); fell back to static base GLB`;
+              }
+            }
+
+            if (rigIntakeRejectedReason) {
+              finalArtifact = baseStaticArtifact;
+              rigAlreadyOptimized = false;
+              rigMeta = {
+                rigged: false,
+                rigFallbackReason: rigIntakeRejectedReason,
+                ...(rigResult.checkTaskId ? { checkTaskId: rigResult.checkTaskId } : {}),
+                ...(rigResult.rigTaskId ? { rigTaskId: rigResult.rigTaskId } : {}),
+                ...(rigResult.animationTaskId ? { animationTaskId: rigResult.animationTaskId } : {}),
+                ...(rigResult.remeshTaskId ? { remeshTaskId: rigResult.remeshTaskId } : {}),
+                ...(rigResult.voxaModelId ? { voxaModelId: rigResult.voxaModelId } : {}),
+                rigInputGlbHash: inputGlbHash,
+                rigActionSetFingerprint: actionSetFingerprint,
+              };
+              recordRigCheckpoint({ rigStage: "fallback_base" });
+            } else {
+              finalArtifact = acceptedRigArtifact;
+              rigAlreadyOptimized = true;
+              if (rigOpt.warning) {
+                rigWarning = [rigWarning, rigOpt.warning].filter(Boolean).join(" ");
+              }
+              rigMeta = {
+                rigged: true,
+                ...(rigResult.animationPresetApplied ? { animationPresetApplied: rigResult.animationPresetApplied } : {}),
+                ...(rigResult.animationClipMap ? { animationClipMap: rigResult.animationClipMap } : {}),
+                ...(rigResult.checkTaskId ? { checkTaskId: rigResult.checkTaskId } : {}),
+                ...(rigResult.rigTaskId ? { rigTaskId: rigResult.rigTaskId } : {}),
+                ...(rigResult.animationTaskId ? { animationTaskId: rigResult.animationTaskId } : {}),
+                ...(rigResult.remeshTaskId ? { remeshTaskId: rigResult.remeshTaskId } : {}),
+                ...(rigResult.voxaModelId ? { voxaModelId: rigResult.voxaModelId } : {}),
+                rigInputGlbHash: inputGlbHash,
+                rigActionSetFingerprint: actionSetFingerprint,
+                rigSettledResultHash: rigResult.artifact.contentHash,
+              };
+            }
           } else {
             rigMeta = {
               rigged: false,
@@ -3376,12 +3445,14 @@ async function continueModel3dJob(
           }
         }
       }
-      const optimized = await optimizeDownloadedModel3dArtifact(finalArtifact, {
-        targetPolycount: resolveEffectiveTargetPolycount(),
-        ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
-        ...(opts.skipLocalOptimization ? { skipLocalOptimization: true } : {}),
-        ...(signal ? { signal } : {}),
-      });
+      const optimized = rigAlreadyOptimized
+        ? { artifact: finalArtifact, warning: undefined }
+        : await optimizeDownloadedModel3dArtifact(finalArtifact, {
+            targetPolycount: resolveEffectiveTargetPolycount(),
+            ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+            ...(opts.skipLocalOptimization ? { skipLocalOptimization: true } : {}),
+            ...(signal ? { signal } : {}),
+          });
       finalArtifact = optimized.artifact;
       let localPath: string | undefined;
       if (opts.persistArtifact) {
@@ -3476,19 +3547,28 @@ export function claimModel3dSubmission(
   const rawParsed = Model3dGenerationRequestSchema.parse(params.request);
   const { config, journal } = params;
   const existing = journal.getJobByOperationId?.(params.projectId, "model3d", rawParsed.idempotencyKey);
+  const existingPoseVersion = existing?.model3dResume?.poseEncodingVersion;
   const effectiveAssetProfile = rawParsed.assetProfile ?? params.collectionOptions?.assetProfile;
   const shouldApplyHumanoidPose =
     config.protocol === "voxa-3d-mcp" &&
     rawParsed.mode === "text-to-3d" &&
     effectiveAssetProfile === "animated-humanoid" &&
-    !(existing && !existing.model3dResume?.poseEncodingVersion);
-  const posePreset = rawParsed.posePreset ?? params.collectionOptions?.posePreset;
+    !(existing && !existingPoseVersion);
+  const posePreset =
+    rawParsed.posePreset ??
+    params.collectionOptions?.posePreset ??
+    (existing && existingPoseVersion && existingPoseVersion !== VOXA_HUMANOID_POSE_PROMPT_VERSION
+      ? (existing.model3dResume?.posePreset ?? (existingPoseVersion === "humanoid-pose-v1" ? "a-pose" : undefined))
+      : undefined);
   const req = shouldApplyHumanoidPose
-    ? prepareVoxaHumanoidTextRequest({
-        ...rawParsed,
-        assetProfile: "animated-humanoid",
-        ...(posePreset ? { posePreset } : {}),
-      })
+    ? prepareVoxaHumanoidTextRequest(
+        {
+          ...rawParsed,
+          assetProfile: "animated-humanoid",
+          ...(posePreset ? { posePreset } : {}),
+        },
+        existingPoseVersion ? { poseEncodingVersion: existingPoseVersion } : undefined,
+      )
     : { ...rawParsed, poseEncodingVersion: undefined };
   const animationInputs = [
     req.animationPreset,

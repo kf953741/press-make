@@ -49,66 +49,166 @@ function cleanBoneKey(name: string): string {
   return withoutNs.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function buildBaseNodeResolver(baseDoc: Document): (donorDoc: Document) => Map<GltfNode, GltfNode> {
+function buildParentMap(doc: Document): Map<GltfNode, GltfNode | null> {
+  const parentMap = new Map<GltfNode, GltfNode | null>();
+  for (const node of doc.getRoot().listNodes()) {
+    if (!parentMap.has(node)) parentMap.set(node, null);
+    for (const child of node.listChildren()) {
+      parentMap.set(child, node);
+    }
+  }
+  return parentMap;
+}
+
+function getAncestorNormChain(node: GltfNode, parentMap: Map<GltfNode, GltfNode | null>): string[] {
+  const chain: string[] = [];
+  let cur = parentMap.get(node) ?? null;
+  const seen = new Set<GltfNode>();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const norm = cleanBoneKey(cur.getName().trim());
+    if (norm) chain.push(norm);
+    cur = parentMap.get(cur) ?? null;
+  }
+  return chain;
+}
+
+function isNodeAncestor(
+  candidateAncestor: GltfNode,
+  node: GltfNode,
+  parentMap: Map<GltfNode, GltfNode | null>,
+): boolean {
+  let cur = parentMap.get(node) ?? null;
+  const seen = new Set<GltfNode>();
+  while (cur && !seen.has(cur)) {
+    if (cur === candidateAncestor) return true;
+    seen.add(cur);
+    cur = parentMap.get(cur) ?? null;
+  }
+  return false;
+}
+
+function buildStrictBaseNodeResolver(baseDoc: Document) {
   const baseNodes = baseDoc.getRoot().listNodes();
-  const byExact = new Map<string, GltfNode>();
-  const ambiguousExact = new Set<string>();
-  const byNorm = new Map<string, GltfNode>();
-  const ambiguousNorm = new Set<string>();
-
-  for (const node of baseNodes) {
-    const raw = node.getName().trim();
-    if (!raw) continue;
-    if (byExact.has(raw)) ambiguousExact.add(raw);
-    else byExact.set(raw, node);
-
-    const norm = cleanBoneKey(raw);
-    if (!norm) continue;
-    if (byNorm.has(norm)) ambiguousNorm.add(norm);
-    else byNorm.set(norm, node);
+  const baseParentMap = buildParentMap(baseDoc);
+  const baseSkinJointSet = new Set<GltfNode>();
+  for (const skin of baseDoc.getRoot().listSkins()) {
+    for (const joint of skin.listJoints()) baseSkinJointSet.add(joint);
   }
 
-  const baseSkinJoints = baseDoc.getRoot().listSkins()[0]?.listJoints() ?? [];
+  const byExact = new Map<string, GltfNode[]>();
+  const byNorm = new Map<string, GltfNode[]>();
+  const baseIndex = new Map<GltfNode, number>();
 
-  return (donorDoc: Document): Map<GltfNode, GltfNode> => {
+  baseNodes.forEach((node, idx) => {
+    baseIndex.set(node, idx);
+    const raw = node.getName().trim();
+    if (!raw) return;
+    const exactList = byExact.get(raw);
+    if (exactList) exactList.push(node);
+    else byExact.set(raw, [node]);
+
+    const norm = cleanBoneKey(raw);
+    if (!norm) return;
+    const normList = byNorm.get(norm);
+    if (normList) normList.push(node);
+    else byNorm.set(norm, [node]);
+  });
+
+  return (
+    donorDoc: Document,
+    donorTargets: ReadonlySet<GltfNode>,
+    clipLabel: string,
+  ): Map<GltfNode, GltfNode> => {
+    const donorParentMap = buildParentMap(donorDoc);
+    const donorSkinJointSet = new Set<GltfNode>();
+    for (const skin of donorDoc.getRoot().listSkins()) {
+      for (const joint of skin.listJoints()) donorSkinJointSet.add(joint);
+    }
+
     const map = new Map<GltfNode, GltfNode>();
-    const donorSkinJoints = donorDoc.getRoot().listSkins()[0]?.listJoints() ?? [];
-    if (
-      baseSkinJoints.length > 0 &&
-      donorSkinJoints.length === baseSkinJoints.length
-    ) {
-      let matches = 0;
-      for (let i = 0; i < baseSkinJoints.length; i++) {
-        if (cleanBoneKey(donorSkinJoints[i]!.getName()) === cleanBoneKey(baseSkinJoints[i]!.getName())) {
-          matches += 1;
+    const reverseMap = new Map<GltfNode, GltfNode>();
+
+    for (const donorNode of donorTargets) {
+      const raw = donorNode.getName().trim();
+      const norm = cleanBoneKey(raw);
+      if (!raw || !norm) {
+        throw new Error(`Donor clip "${clipLabel}" targets an unnamed node`);
+      }
+
+      const exactCandidates = byExact.get(raw) ?? [];
+      let candidates = exactCandidates.length > 0 ? exactCandidates : (byNorm.get(norm) ?? []);
+      if (candidates.length === 0) {
+        throw new Error(
+          `Donor clip "${clipLabel}" references unmappable target node "${raw}"`,
+        );
+      }
+
+      if (candidates.length > 1) {
+        const donorIsJoint = donorSkinJointSet.has(donorNode);
+        const byJointRole = candidates.filter((c) => baseSkinJointSet.has(c) === donorIsJoint);
+        if (byJointRole.length > 0) candidates = byJointRole;
+      }
+
+      if (candidates.length > 1) {
+        const donorChain = getAncestorNormChain(donorNode, donorParentMap);
+        for (let depth = 0; depth < donorChain.length && candidates.length > 1; depth++) {
+          const expectedAnc = donorChain[depth]!;
+          const narrowed = candidates.filter(
+            (c) => getAncestorNormChain(c, baseParentMap)[depth] === expectedAnc,
+          );
+          if (narrowed.length > 0) candidates = narrowed;
         }
       }
-      if (matches >= Math.max(1, Math.floor(baseSkinJoints.length * 0.5))) {
-        for (let i = 0; i < baseSkinJoints.length; i++) {
-          map.set(donorSkinJoints[i]!, baseSkinJoints[i]!);
+
+      if (candidates.length !== 1) {
+        throw new Error(
+          `Donor clip "${clipLabel}" has ambiguous target node "${raw}" (${candidates.length} candidates)`,
+        );
+      }
+
+      const chosen = candidates[0]!;
+      const existingDonor = reverseMap.get(chosen);
+      if (existingDonor && existingDonor !== donorNode) {
+        throw new Error(
+          `Donor clip "${clipLabel}" maps multiple nodes ("${existingDonor.getName()}" and "${raw}") onto base node "${chosen.getName()}"`,
+        );
+      }
+      map.set(donorNode, chosen);
+      reverseMap.set(chosen, donorNode);
+    }
+
+    // Verify mapped parent-child hierarchy consistency (fail closed on structural mismatch).
+    for (const [donorNode, baseNode] of map.entries()) {
+      const baseChain = getAncestorNormChain(baseNode, baseParentMap);
+      let curDonorParent = donorParentMap.get(donorNode) ?? null;
+      const seen = new Set<GltfNode>();
+      while (curDonorParent && !seen.has(curDonorParent)) {
+        seen.add(curDonorParent);
+        const mappedParent = map.get(curDonorParent);
+        if (mappedParent) {
+          if (!isNodeAncestor(mappedParent, baseNode, baseParentMap)) {
+            throw new Error(
+              `Donor clip "${clipLabel}" hierarchy mismatch: "${donorNode.getName()}" is under "${curDonorParent.getName()}" in donor, but "${baseNode.getName()}" is not under "${mappedParent.getName()}" in base`,
+            );
+          }
+          break;
         }
+        const donorParentNorm = cleanBoneKey(curDonorParent.getName().trim());
+        if (
+          donorParentNorm &&
+          donorSkinJointSet.has(curDonorParent) &&
+          byNorm.has(donorParentNorm) &&
+          !baseChain.includes(donorParentNorm)
+        ) {
+          throw new Error(
+            `Donor clip "${clipLabel}" hierarchy mismatch: "${donorNode.getName()}" is under skeleton joint "${curDonorParent.getName()}" in donor, which is not an ancestor of "${baseNode.getName()}" in base`,
+          );
+        }
+        curDonorParent = donorParentMap.get(curDonorParent) ?? null;
       }
     }
 
-    for (const donorNode of donorDoc.getRoot().listNodes()) {
-      if (map.has(donorNode)) continue;
-      const raw = donorNode.getName().trim();
-      if (!raw) continue;
-      if (!ambiguousExact.has(raw)) {
-        const exact = byExact.get(raw);
-        if (exact) {
-          map.set(donorNode, exact);
-          continue;
-        }
-      }
-      const norm = cleanBoneKey(raw);
-      if (norm && !ambiguousNorm.has(norm)) {
-        const normalized = byNorm.get(norm);
-        if (normalized) {
-          map.set(donorNode, normalized);
-        }
-      }
-    }
     return map;
   };
 }
@@ -116,6 +216,7 @@ function buildBaseNodeResolver(baseDoc: Document): (donorDoc: Document) => Map<G
 /**
  * Merges animation clips from one or more single-clip GLB artifacts into a base rigged GLB
  * in pure JS/WASM (zero Blender), preserving original mesh, materials, textures, skin, and IBMs.
+ * Uses strict 1-to-1 semantic/hierarchy node mapping and fails closed on any unmappable or dropped track.
  */
 export async function mergeGlbAnimations(
   options: MergeGlbAnimationsOptions,
@@ -139,7 +240,7 @@ export async function mergeGlbAnimations(
     }
   }
 
-  const resolveNodeMap = buildBaseNodeResolver(baseDoc);
+  const resolveNodeMap = buildStrictBaseNodeResolver(baseDoc);
   const clipNames: string[] = [];
   const usedClipNames = new Set<string>(
     root.listAnimations().map((anim) => anim.getName()).filter(Boolean),
@@ -164,9 +265,21 @@ export async function mergeGlbAnimations(
       throw new Error(`Donor GLB for clip "${desiredName}" contains no animation channels`);
     }
 
-    const nodeMap = resolveNodeMap(donorDoc);
+    const channels = sourceAnim.listChannels();
+    const donorTargets = new Set<GltfNode>();
+    for (const channel of channels) {
+      const donorTarget = channel.getTargetNode();
+      const targetPath = channel.getTargetPath();
+      const sampler = channel.getSampler();
+      if (!donorTarget || !targetPath || !sampler) {
+        throw new Error(`Donor clip "${desiredName}" contains an incomplete animation channel`);
+      }
+      donorTargets.add(donorTarget);
+    }
+
+    const nodeMap = resolveNodeMap(donorDoc, donorTargets, desiredName);
     const clonedAccessors = new Map<Accessor, Accessor>();
-    const cloneAccessor = (src: Accessor, label: string): Accessor => {
+    const cloneAccessor = (src: Accessor, label: string, checkTimestamps = false): Accessor => {
       const cached = clonedAccessors.get(src);
       if (cached) return cached;
       const arr = src.getArray();
@@ -175,6 +288,19 @@ export async function mergeGlbAnimations(
       }
       if (arr instanceof Float32Array && arr.some((v) => !Number.isFinite(v))) {
         throw new Error(`Donor clip "${desiredName}" has non-finite animation values (${label})`);
+      }
+      if (checkTimestamps) {
+        let last = -1;
+        for (let i = 0; i < arr.length; i++) {
+          const t = Number(arr[i]);
+          if (!Number.isFinite(t) || t < 0 || t <= last) {
+            throw new Error(`Donor clip "${desiredName}" has non-monotonic animation timestamps`);
+          }
+          last = t;
+        }
+        if (last <= 0) {
+          throw new Error(`Donor clip "${desiredName}" has zero animation duration`);
+        }
       }
       const copy = baseDoc
         .createAccessor(label)
@@ -188,47 +314,60 @@ export async function mergeGlbAnimations(
 
     const destAnim = baseDoc.createAnimation(desiredName);
     const seenTargets = new Set<string>();
+    const baseNodeList = baseDoc.getRoot().listNodes();
     let boundChannels = 0;
 
-    for (const channel of sourceAnim.listChannels()) {
-      const donorTarget = channel.getTargetNode();
-      const targetPath = channel.getTargetPath();
-      const sampler = channel.getSampler();
-      if (!donorTarget || !targetPath || !sampler) continue;
+    try {
+      for (const channel of channels) {
+        const donorTarget = channel.getTargetNode()!;
+        const targetPath = channel.getTargetPath()!;
+        const sampler = channel.getSampler()!;
+        const baseTarget = nodeMap.get(donorTarget);
+        if (!baseTarget) {
+          throw new Error(
+            `Donor clip "${desiredName}" references unmappable target node "${donorTarget.getName() || "(unnamed)"}"`,
+          );
+        }
 
-      const baseTarget = nodeMap.get(donorTarget);
-      if (!baseTarget) continue;
+        const targetKey = `${baseNodeList.indexOf(baseTarget)}:${targetPath}`;
+        if (seenTargets.has(targetKey)) {
+          throw new Error(
+            `Donor clip "${desiredName}" has duplicate animation channel for "${baseTarget.getName()}:${targetPath}"`,
+          );
+        }
 
-      const targetKey = `${baseDoc.getRoot().listNodes().indexOf(baseTarget)}:${targetPath}`;
-      if (seenTargets.has(targetKey)) continue;
+        const srcInput = sampler.getInput();
+        const srcOutput = sampler.getOutput();
+        if (!srcInput || !srcOutput) {
+          throw new Error(`Donor clip "${desiredName}" sampler is missing input or output accessor`);
+        }
 
-      const srcInput = sampler.getInput();
-      const srcOutput = sampler.getOutput();
-      if (!srcInput || !srcOutput) continue;
+        const inputCopy = cloneAccessor(srcInput, `${desiredName}_times`, true);
+        const outputCopy = cloneAccessor(srcOutput, `${desiredName}_${targetPath}`, false);
 
-      const inputCopy = cloneAccessor(srcInput, `${desiredName}_times`);
-      const outputCopy = cloneAccessor(srcOutput, `${desiredName}_${targetPath}`);
+        const destSampler = baseDoc
+          .createAnimationSampler()
+          .setInput(inputCopy)
+          .setOutput(outputCopy)
+          .setInterpolation(sampler.getInterpolation());
+        const destChannel = baseDoc
+          .createAnimationChannel()
+          .setTargetNode(baseTarget)
+          .setTargetPath(targetPath)
+          .setSampler(destSampler);
+        destAnim.addSampler(destSampler).addChannel(destChannel);
+        seenTargets.add(targetKey);
+        boundChannels += 1;
+      }
 
-      const destSampler = baseDoc
-        .createAnimationSampler()
-        .setInput(inputCopy)
-        .setOutput(outputCopy)
-        .setInterpolation(sampler.getInterpolation());
-      const destChannel = baseDoc
-        .createAnimationChannel()
-        .setTargetNode(baseTarget)
-        .setTargetPath(targetPath)
-        .setSampler(destSampler);
-      destAnim.addSampler(destSampler).addChannel(destChannel);
-      seenTargets.add(targetKey);
-      boundChannels += 1;
-    }
-
-    if (boundChannels === 0) {
+      if (boundChannels !== channels.length) {
+        throw new Error(
+          `Donor clip "${desiredName}" dropped channels (${boundChannels}/${channels.length})`,
+        );
+      }
+    } catch (err) {
       destAnim.dispose();
-      throw new Error(
-        `Donor clip "${desiredName}" had 0 channels matching the rigged base skeleton`,
-      );
+      throw err;
     }
 
     usedClipNames.add(desiredName);

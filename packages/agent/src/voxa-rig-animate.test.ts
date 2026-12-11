@@ -830,4 +830,359 @@ describe("Item 121 · Voxa3D cloud auto-rigging, animation, remesh & fallback", 
     expect(hostRes.details?.rigRoute).toBe("cloud-rig");
     expect(hostRes.details?.clipMap).toEqual({ idle: "idle" });
   });
+
+  it("P1-1: resumes in-flight remesh even when base voxaRigSourceModelId exists and atomically pairs remeshed model_id with post-remesh rig idempotency_key", async () => {
+    const fx = await getRealHumanoidFixtures();
+    const journal = createJournal();
+    const rigCalls: Array<{ model_id: unknown; idempotency_key: unknown }> = [];
+    let remeshPosts = 0;
+    let failFirstRemeshPollCount = 5;
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      if (url === "https://cdn.voxa3d.ai/rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      if (url === "https://cdn.voxa3d.ai/anim-idle.glb") return new Response(new Uint8Array(fx.singleClips.idle!));
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }, { name: "remesh_model" }] });
+      }
+      const name = rpc.params?.name;
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_p1_1", status: "PENDING" }));
+      if (name === "remesh_model") {
+        remeshPosts += 1;
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "remesh_p1_1", status: "PENDING" }));
+      }
+      if (name === "rig_model") {
+        rigCalls.push({ model_id: args.model_id, idempotency_key: args.idempotency_key });
+        if (args.model_id === "mdl_base_260k") {
+          return mcpJsonResponse(rpc.id, mcpToolResult({
+            http_status: 422,
+            error: { code: "too_many_faces", message: "too many faces", details: { actual_faces: 260_000 } },
+          }, true));
+        }
+        // Must NEVER receive the old :rig key with the new remeshed model_id!
+        if (!String(args.idempotency_key).endsWith(":rig:remeshed")) {
+          return mcpJsonResponse(rpc.id, mcpToolResult({
+            http_status: 409,
+            error: { code: "idempotency_key_reused", message: "key reused with different body" },
+          }, true));
+        }
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1_1", status: "PENDING" }));
+      }
+      if (name === "animate_model") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_1", status: "PENDING" }));
+      }
+      if (name === "get_task") {
+        if (args.task_id === "gen_p1_1") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_p1_1", status: "SUCCEEDED", model_id: "mdl_base_260k", model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" } }));
+        if (args.task_id === "remesh_p1_1") {
+          if (failFirstRemeshPollCount > 0) {
+            failFirstRemeshPollCount -= 1;
+            throw new Error("network disconnect during remesh poll");
+          }
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "remesh_p1_1", status: "SUCCEEDED", result: { model_id: "mdl_remeshed_p1_1", model_url: "https://cdn.voxa3d.ai/base.glb" } }));
+        }
+        if (args.task_id === "rig_p1_1") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1_1", status: "SUCCEEDED", result: { model_id: "mdl_rig_p1_1", model_url: "https://cdn.voxa3d.ai/rigged.glb" } }));
+        if (args.task_id === "anim_p1_1") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_1", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-idle.glb" } }));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name ?? ""}`);
+    });
+
+    const cfg = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_p1_1", fetchImpl };
+    const first = await generateModel3dWithJournal({
+      projectId: "proj-p1-1",
+      config: cfg,
+      request: {
+        idempotencyKey: "op-p1-1",
+        providerAccountId: "default",
+        prompt: "hero knight",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        texture: true,
+        pbr: true,
+        rig: true,
+        animationPreset: "idle",
+      },
+      journal,
+      sleepImpl: async () => {},
+    });
+
+    expect(first.outcome.outcome).toBe("unknown_outcome");
+    const ckptAfterCrash = journal.getJob(first.job.jobId)!.checkpoint!;
+    expect(ckptAfterCrash.rigStage).toBe("remesh_submitted");
+    expect(ckptAfterCrash.voxaRemeshTaskId).toBe("remesh_p1_1");
+    // Base source model ID was already stored by initial rig_submitting; resume MUST still finish remesh!
+    expect(ckptAfterCrash.voxaRigSourceModelId).toBe("mdl_base_260k");
+
+    const resumed = await resumeModel3dWithJournal({ journal, sleepImpl: async () => {} }, first.job.jobId, cfg);
+    expect(remeshPosts).toBe(1);
+    expect(resumed.outcome).toMatchObject({ outcome: "completed", rigged: true, remeshTaskId: "remesh_p1_1", rigTaskId: "rig_p1_1" });
+    expect(rigCalls).toHaveLength(2);
+    expect(rigCalls[0]).toEqual({ model_id: "mdl_base_260k", idempotency_key: `${first.job.jobId}:rig` });
+    expect(rigCalls[1]).toEqual({ model_id: "mdl_remeshed_p1_1", idempotency_key: `${first.job.jobId}:rig:remeshed` });
+  });
+
+  it("P1-2: keeps job unknown_outcome (never fallback_base) when paid rig_model or animate_model gets empty SSE or missing taskId, then replays same idempotency_key", async () => {
+    const fx = await getRealHumanoidFixtures();
+    const journal = createJournal();
+    const rigKeysSeen: string[] = [];
+    const animKeysSeen: string[] = [];
+    let rigEmptySseRemaining = 7;
+    let animMissingIdRemaining = 7;
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      if (url === "https://cdn.voxa3d.ai/rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      if (url === "https://cdn.voxa3d.ai/anim-idle.glb") return new Response(new Uint8Array(fx.singleClips.idle!));
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }] });
+      }
+      const name = rpc.params?.name;
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_p1_2", status: "PENDING" }));
+      if (name === "rig_model") {
+        rigKeysSeen.push(String(args.idempotency_key));
+        if (rigEmptySseRemaining > 0) {
+          rigEmptySseRemaining -= 1;
+          return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+        }
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1_2", status: "PENDING" }));
+      }
+      if (name === "animate_model") {
+        animKeysSeen.push(String(args.idempotency_key));
+        if (animMissingIdRemaining > 0) {
+          animMissingIdRemaining -= 1;
+          return mcpJsonResponse(rpc.id, mcpToolResult({ status: "PENDING" }));
+        }
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_2", status: "PENDING" }));
+      }
+      if (name === "get_task") {
+        if (args.task_id === "gen_p1_2") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_p1_2", status: "SUCCEEDED", model_id: "mdl_p1_2", model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" } }));
+        if (args.task_id === "rig_p1_2") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1_2", status: "SUCCEEDED", result: { model_id: "mdl_rig_p1_2", model_url: "https://cdn.voxa3d.ai/rigged.glb" } }));
+        if (args.task_id === "anim_p1_2") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_2", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-idle.glb" } }));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name ?? ""}`);
+    });
+
+    const cfg = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_p1_2", fetchImpl };
+    const first = await generateModel3dWithJournal({
+      projectId: "proj-p1-2",
+      config: cfg,
+      request: {
+        idempotencyKey: "op-p1-2",
+        providerAccountId: "default",
+        prompt: "hero knight",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        texture: true,
+        pbr: true,
+        rig: true,
+        animationPreset: "idle",
+      },
+      journal,
+      sleepImpl: async () => {},
+    });
+    expect(first.outcome.outcome).toBe("unknown_outcome");
+    expect(journal.getJob(first.job.jobId)!.checkpoint?.rigStage).toBe("rig_submitting");
+
+    // Resume 1: rig_model succeeds with identical idempotency_key, then animate_model gets missing taskId -> still unknown_outcome (not fallback_base!)
+    const second = await resumeModel3dWithJournal({ journal, sleepImpl: async () => {} }, first.job.jobId, cfg);
+    expect(second.outcome.outcome).toBe("unknown_outcome");
+    expect(journal.getJob(first.job.jobId)!.checkpoint?.rigStage).toBe("animation_submitting");
+    expect(new Set(rigKeysSeen).size).toBe(1);
+
+    // Resume 2: animate_model replays exact same idempotency_key and completes rigged+animated!
+    const third = await resumeModel3dWithJournal({ journal, sleepImpl: async () => {} }, first.job.jobId, cfg);
+    expect(third.outcome).toMatchObject({ outcome: "completed", rigged: true, rigTaskId: "rig_p1_2", animationTaskId: "anim_p1_2" });
+    expect(new Set(animKeysSeen).size).toBe(1);
+  });
+
+  it("P1-3: proactively remeshes static bases exceeding game budget before paying for rig_model, and falls back to decimated static base + local-autorig if cloud rig still exceeds budget", async () => {
+    const fx = await getRealHumanoidFixtures();
+    const highStatic = await buildStaticHumanoidGlb({ variant: "t-pose", targetTriangles: 3_600 });
+    const highRigged = await runLocalHumanoidAutoRig(highStatic, { posePreset: "t-pose" });
+    expect(highRigged.status).toBe("verified");
+    const highInspect = await inspectGlbBufferAsync(highStatic);
+    expect(highInspect.triangleCount).toBeGreaterThan(2_500);
+
+    // Case A: sourceTriangleCount (3600) > targetPolycount (2200), even though <= 200k Voxa limit -> remesh_model runs BEFORE rig_model!
+    const journalA = createJournal();
+    const callOrder: string[] = [];
+    let remeshTargetSeen = 0;
+
+    const preRemeshFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/high-base.glb") return new Response(new Uint8Array(highStatic));
+      if (url === "https://cdn.voxa3d.ai/low-rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      if (url === "https://cdn.voxa3d.ai/low-idle.glb") return new Response(new Uint8Array(fx.singleClips.idle!));
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }, { name: "remesh_model" }] });
+      }
+      const name = rpc.params?.name ?? "";
+      const args = rpc.params?.arguments ?? {};
+      callOrder.push(name);
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_p1_3a", status: "PENDING" }));
+      if (name === "remesh_model") {
+        remeshTargetSeen = Number(args.target_faces);
+        expect(args.model_id).toBe("mdl_3600");
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rm_p1_3a", status: "PENDING" }));
+      }
+      if (name === "rig_model") {
+        expect(args.model_id).toBe("mdl_2200");
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1_3a", status: "PENDING" }));
+      }
+      if (name === "animate_model") {
+        expect(args.model_id).toBe("mdl_rig_2200");
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_3a", status: "PENDING" }));
+      }
+      if (name === "get_task") {
+        if (args.task_id === "g_p1_3a") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_p1_3a", status: "SUCCEEDED", model_id: "mdl_3600", model_urls: { glb: "https://cdn.voxa3d.ai/high-base.glb" } }));
+        if (args.task_id === "rm_p1_3a") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rm_p1_3a", status: "SUCCEEDED", result: { model_id: "mdl_2200", model_url: "https://cdn.voxa3d.ai/low-rigged.glb" } }));
+        if (args.task_id === "rig_p1_3a") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1_3a", status: "SUCCEEDED", result: { model_id: "mdl_rig_2200", model_url: "https://cdn.voxa3d.ai/low-rigged.glb" } }));
+        if (args.task_id === "anim_p1_3a") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_3a", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/low-idle.glb" } }));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name}`);
+    });
+
+    const preRemeshRes = await generateModel3dWithJournal({
+      projectId: "proj-p1-3a",
+      config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_p1_3a", fetchImpl: preRemeshFetch },
+      request: {
+        idempotencyKey: "op-p1-3a",
+        providerAccountId: "default",
+        prompt: "knight hero",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        targetPolycount: 2_200,
+        texture: true,
+        pbr: true,
+        rig: true,
+        animationPreset: "idle",
+      },
+      journal: journalA,
+      sleepImpl: async () => {},
+    });
+    expect(preRemeshRes.outcome).toMatchObject({ outcome: "completed", rigged: true, remeshTaskId: "rm_p1_3a" });
+    expect(remeshTargetSeen).toBeLessThanOrEqual(2_200);
+    expect(callOrder.indexOf("remesh_model")).toBeGreaterThan(-1);
+    expect(callOrder.indexOf("remesh_model")).toBeLessThan(callOrder.indexOf("rig_model"));
+
+    // Case B: If cloud rig STILL outputs an over-budget rigged GLB (e.g. remesh returned > targetPolycount),
+    // continueModel3dJob rejects it and falls back to the decimated static base GLB -> host-tools stages local-autorig!
+    const journalB = createJournal();
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-voxa-p1-3b-"));
+    tempDirs.push(ws);
+    const ops = createRestrictedWorkspaceOps(ws);
+
+    const { io } = await createConfiguredNodeIO(false);
+    const highRigNoAnimDoc = await io.readBinary(new Uint8Array(highRigged.bytes!));
+    for (const a of [...highRigNoAnimDoc.getRoot().listAnimations()]) a.dispose();
+    const highRigNoAnim = await io.writeBinary(highRigNoAnimDoc);
+
+    const highRigIdleDoc = await io.readBinary(new Uint8Array(highRigged.bytes!));
+    for (const a of [...highRigIdleDoc.getRoot().listAnimations()]) {
+      if (a.getName() !== "idle") a.dispose();
+    }
+    const highRigIdle = await io.writeBinary(highRigIdleDoc);
+
+    const overBudgetRigFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/high-base.glb") return new Response(new Uint8Array(highStatic));
+      if (url === "https://cdn.voxa3d.ai/high-rigged.glb") return new Response(new Uint8Array(highRigNoAnim));
+      if (url === "https://cdn.voxa3d.ai/high-idle.glb") return new Response(new Uint8Array(highRigIdle));
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }, { name: "remesh_model" }] });
+      }
+      const name = rpc.params?.name ?? "";
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_p1_3b", status: "PENDING" }));
+      if (name === "remesh_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rm_p1_3b", status: "PENDING" }));
+      if (name === "rig_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1_3b", status: "PENDING" }));
+      if (name === "animate_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_3b", status: "PENDING" }));
+      if (name === "get_task") {
+        if (args.task_id === "g_p1_3b") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_p1_3b", status: "SUCCEEDED", model_id: "mdl_3600_b", model_urls: { glb: "https://cdn.voxa3d.ai/high-base.glb" } }));
+        if (args.task_id === "rm_p1_3b") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rm_p1_3b", status: "SUCCEEDED", result: { model_id: "mdl_still_3600", model_url: "https://cdn.voxa3d.ai/high-base.glb" } }));
+        if (args.task_id === "rig_p1_3b") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1_3b", status: "SUCCEEDED", result: { model_id: "mdl_rig_3600", model_url: "https://cdn.voxa3d.ai/high-rigged.glb" } }));
+        if (args.task_id === "anim_p1_3b") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_3b", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/high-idle.glb" } }));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name}`);
+    });
+
+    const hostFallbackRes = await executeUnifiedHostTool(
+      {
+        workspaceDir: ws,
+        ops,
+        mode: "execute",
+        engineId: "three-3d",
+        callbacks: {
+          generateModel3d: async (args) => {
+            const out = await generateModel3dWithJournal({
+              projectId: "proj-p1-3b",
+              config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_p1_3b", fetchImpl: overBudgetRigFetch },
+              request: {
+                idempotencyKey: args.operationId,
+                providerAccountId: "default",
+                prompt: args.prompt,
+                mode: "text-to-3d",
+                assetProfile: args.assetProfile,
+                ...(args.targetPolycount !== undefined ? { targetPolycount: args.targetPolycount } : {}),
+                texture: true,
+                pbr: true,
+                rig: args.rig ?? false,
+                animationPreset: "idle",
+              },
+              journal: journalB,
+              sleepImpl: async () => {},
+              ...(args.collectionOptions ? { collectionOptions: args.collectionOptions } : {}),
+            });
+            return out.outcome;
+          },
+        },
+      },
+      "pressmake_asset",
+      {
+        action: "generate_3d_model",
+        prompt: "knight hero",
+        outputPath: "assets/models/knight.glb",
+        assetProfile: "animated-humanoid",
+        assetUsage: "realtime",
+        maxGameTriangles: 1_500,
+        rig: true,
+      },
+    );
+    expect(hostFallbackRes.ok).toBe(true);
+    expect(hostFallbackRes.details?.rigged).toBe(true);
+    expect(hostFallbackRes.details?.rigRoute).toBe("local-autorig");
+    expect(hostFallbackRes.details?.cloudRigFallbackReason).toMatch(/triangle-budget|failed runtime intake/);
+    const knightBytes = await readFile(path.join(ws, "assets/models/knight.glb"));
+    const knightInspect = await inspectGlbBufferAsync(knightBytes);
+    expect(knightInspect.triangleCount).toBeLessThanOrEqual(1_500);
+    expect(knightInspect.hasSkinningAttributes).toBe(true);
+    expect(knightInspect.playableAnimationCount).toBe(10);
+  });
 });

@@ -1117,12 +1117,41 @@ async function finishMediaTool(
       finalReadiness.issues.includes("missing-humanoid-rig") &&
       !finalReport.hasSkinningAttributes &&
       !finalReport.hasMorphTargets && finalReport.skinCount === 0 && finalReport.animationCount === 0 &&
-      finalReadiness.issues.every(issue => issue === "missing-humanoid-rig" || issue === "byte-budget")
+      finalReadiness.issues.every(issue =>
+        issue === "missing-humanoid-rig" ||
+        issue === "byte-budget" ||
+        issue === "triangle-budget" ||
+        issue === "texture-dimension-budget",
+      )
     ) {
+      let rigInputBytes = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (
+        finalReadiness.issues.includes("triangle-budget") ||
+        finalReadiness.issues.includes("texture-dimension-budget")
+      ) {
+        try {
+          const preOpt = await optimizeGlbZeroBlender(rigInputBytes, {
+            targetPolycount: finalReadiness.budget.triangles,
+            ...(finalReadiness.budget.maxTextureDimension !== undefined
+              ? { maxTextureDimension: finalReadiness.budget.maxTextureDimension }
+              : {}),
+            draco: false,
+            skipSimplify: !finalReadiness.issues.includes("triangle-budget"),
+            forceSimplify: finalReadiness.issues.includes("triangle-budget"),
+            textureEncoding: "preserve",
+            preserveDeformationGeometry: true,
+            ...(ctx.signal ? { signal: ctx.signal } : {}),
+          });
+          rigInputBytes = preOpt.bytes;
+        } catch {
+          ctx.signal?.throwIfAborted();
+        }
+      }
       const localRig = await runLocalHumanoidAutoRigInWorker(
-        new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+        rigInputBytes,
         {
           targetHeightMeters: 1.75,
+          originalSourceGlbSha256,
           ...(persistedOpts?.posePreset ? { posePreset: persistedOpts.posePreset } : {}),
           ...(ctx.signal ? { signal: ctx.signal } : {}),
         },

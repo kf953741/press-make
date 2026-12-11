@@ -344,10 +344,23 @@ async function callVoxaToolWithTransientRetry(
     onProgress?: RigModel3dOptions["onProgress"] | undefined;
   },
 ): Promise<Record<string, unknown>> {
+  const secrets = allVoxaSecrets(cfg);
   for (let retry = 0; ; retry++) {
     opts.signal?.throwIfAborted();
     try {
-      return await callVoxaMcpTool(cfg, toolName, args, opts.signal);
+      const res = await callVoxaMcpTool(cfg, toolName, args, opts.signal);
+      if (toolName === "remesh_model" || toolName === "rig_model" || toolName === "animate_model") {
+        const taskId = safeVoxaId(res.id ?? res.task_id, secrets);
+        if (!taskId) {
+          throw new Model3dProviderError(`Voxa3D ${toolName} response missing task id`, {
+            category: "protocol",
+            confirmedNotExecuted: false,
+            retryable: true,
+            ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+          });
+        }
+      }
+      return res;
     } catch (err) {
       if (!isRetryableVoxaError(err, opts.signal) || retry >= MAX_TRANSIENT_SUBMIT_RETRIES) {
         throw err;
@@ -602,7 +615,7 @@ export async function rigVoxaModel3dTask(
 
     // 1. Probe MCP tools/list unless resuming an already-submitted cloud rig/animate flow
     let canRemesh = true;
-    if (!rigTaskId && !remeshTaskId && !voxaRiggedModelId) {
+    if (!rigTaskId && !remeshTaskId && !voxaRiggedModelId && !rigIdempotencyKey && !remeshIdempotencyKey) {
       const availableTools = await listVoxaMcpTools(cfg, opts?.signal);
       if (availableTools !== null) {
         if (!availableTools.includes("rig_model")) {
@@ -682,7 +695,7 @@ export async function rigVoxaModel3dTask(
           throw new Model3dProviderError("Voxa3D remesh_model response missing task id", {
             category: "protocol",
             confirmedNotExecuted: false,
-            retryable: false,
+            retryable: true,
           });
         }
         emitCheckpoint({
@@ -710,21 +723,43 @@ export async function rigVoxaModel3dTask(
         });
       }
       voxaRigSourceModelId = remeshDone.modelId;
+      rigIdempotencyKey = `${jobKeyPrefix}:rig:remeshed`;
       emitCheckpoint({
         voxaRigSourceModelId,
+        voxaRigIdempotencyKey: rigIdempotencyKey,
         rigStage: "remesh_completed",
       });
       return voxaRigSourceModelId;
     };
 
-    // Resume an in-flight remesh before submitting rig_model
+    // Resume an in-flight remesh by stage priority (never skip due to pre-existing base voxaRigSourceModelId)
     if (
       !rigTaskId &&
       !voxaRiggedModelId &&
-      !voxaRigSourceModelId &&
-      (opts?.resumeState?.rigStage === "remesh_submitting" || remeshTaskId)
+      (opts?.resumeState?.rigStage === "remesh_submitting" ||
+        opts?.resumeState?.rigStage === "remesh_submitted")
     ) {
       await runRemeshAndResolveModelId();
+    }
+
+    // Proactive triangle-budget preflight BEFORE spending credits on rig_model / animate_model
+    const needsBudgetPreRemesh =
+      !rigTaskId &&
+      !voxaRiggedModelId &&
+      opts?.resumeState?.rigStage !== "remesh_completed" &&
+      opts?.sourceTriangleCount !== undefined &&
+      opts?.targetPolycount !== undefined &&
+      opts.sourceTriangleCount > opts.targetPolycount &&
+      (!voxaRigSourceModelId || voxaRigSourceModelId === voxaModelId);
+    if (needsBudgetPreRemesh) {
+      if (!canRemesh) {
+        return {
+          rigged: false,
+          ...(voxaModelId ? { voxaModelId } : {}),
+          rigFallbackReason: `Source model (${opts!.sourceTriangleCount} triangles) exceeds game triangle budget (${opts!.targetPolycount}) and remesh_model is unavailable; falling back to static base`,
+        };
+      }
+      await runRemeshAndResolveModelId(opts!.sourceTriangleCount);
     }
 
     // 3. Submit & poll rig_model (with automatic 422 >200k faces remesh guardrail)
@@ -788,12 +823,11 @@ export async function rigVoxaModel3dTask(
 
       rigTaskId = safeVoxaId(rigCreated.id ?? rigCreated.task_id, secrets);
       if (!rigTaskId) {
-        return {
-          rigged: false,
-          ...(remeshTaskId ? { remeshTaskId } : {}),
-          ...(voxaModelId ? { voxaModelId } : {}),
-          rigFallbackReason: "Voxa3D rig_model response missing task id",
-        };
+        throw new Model3dProviderError("Voxa3D rig_model response missing task id", {
+          category: "protocol",
+          confirmedNotExecuted: false,
+          retryable: true,
+        });
       }
       emitCheckpoint({ rigTaskId, rigStage: "rig_submitted" });
     }
@@ -909,7 +943,7 @@ export async function rigVoxaModel3dTask(
           throw new Model3dProviderError(`Voxa3D animate_model (${sub.clipName}) response missing task id`, {
             category: "protocol",
             confirmedNotExecuted: false,
-            retryable: false,
+            retryable: true,
           });
         }
         sub.taskId = createdTaskId;

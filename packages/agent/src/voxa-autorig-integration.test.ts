@@ -110,7 +110,8 @@ import {
 } from "@pressmake/protocol";
 import { executeUnifiedHostTool, type UnifiedHostToolContext } from "./host-tools.js";
 import { claimModel3dSubmission, computeModel3dRequestFingerprint } from "./tripo-meshy.js";
-import { submitVoxaMcpModel3dJob } from "./voxa-mcp.js";
+import { DEFAULT_VOXA_MCP_URL, submitVoxaMcpModel3dJob } from "./voxa-mcp.js";
+import { computeCanonicalFingerprint } from "@pressmake/protocol/node";
 
 const tempDirs: string[] = [];
 
@@ -310,6 +311,98 @@ describe("Item 66 & Item 121 · Voxa T-pose default prompt composition & fingerp
     expect(prependedClause.prompt).not.toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
     expect(prependedClause.prompt.length).toBeLessThanOrEqual(600);
     expect(Buffer.from(prependedClause.prompt).toString("utf8")).toBe(prependedClause.prompt);
+  });
+
+  it("preserves legacy humanoid-pose-v1 A-pose fingerprint when retrying existing operations after upgrade to humanoid-pose-v2", () => {
+    const journal = new MediaJobJournal(":memory:");
+    const config = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_v1_compat" };
+    const rawRequest = {
+      idempotencyKey: "op-v1-queued",
+      providerAccountId: "default",
+      mode: "text-to-3d" as const,
+      assetProfile: "animated-humanoid" as const,
+      prompt: "Crimson martial artist hero",
+      texture: true,
+      pbr: true,
+      rig: false,
+    };
+
+    // Simulate a journal row persisted under historical humanoid-pose-v1 (defaulted to a-pose)
+    const v1Composed = composeModel3dPromptForProfile({
+      prompt: rawRequest.prompt,
+      mode: "text-to-3d",
+      assetProfile: "animated-humanoid",
+      posePreset: "a-pose",
+    });
+    const v1Request = {
+      ...rawRequest,
+      prompt: v1Composed.prompt,
+      posePreset: "a-pose" as const,
+      poseEncodingVersion: "humanoid-pose-v1",
+      targetPolycount: 100_000,
+    };
+    const endpointFingerprint = computeCanonicalFingerprint({ protocol: "voxa-3d-mcp", url: DEFAULT_VOXA_MCP_URL });
+    const v1Semantic = computeModel3dRequestFingerprint({
+      protocol: "voxa-3d-mcp",
+      providerId: "voxa3d",
+      model: "textured",
+      request: v1Request,
+    });
+    const v1Fingerprint = computeCanonicalFingerprint({
+      request: v1Semantic,
+      endpoint: endpointFingerprint,
+      refine: false,
+    });
+    const v1Claim = journal.claimSubmission({
+      projectId: "proj-v1-upgrade",
+      kind: "model3d",
+      providerId: "voxa3d",
+      providerAccountId: "default",
+      model: "textured",
+      idempotencyKey: rawRequest.idempotencyKey,
+      operationScoped: true,
+      initialStatus: "queued",
+      requestFingerprint: v1Fingerprint,
+      model3dResume: {
+        protocol: "voxa-3d-mcp",
+        endpointFingerprint,
+        mode: "text-to-3d",
+        refine: false,
+        pbr: true,
+        targetPolycount: 100_000,
+        assetTier: "hero",
+        assetProfile: "animated-humanoid",
+        posePreset: "a-pose",
+        poseEncodingVersion: "humanoid-pose-v1",
+      },
+      collectionOptions: { assetProfile: "animated-humanoid", posePreset: "a-pose" },
+    });
+    expect(v1Claim.job.model3dResume?.poseEncodingVersion).toBe("humanoid-pose-v1");
+    expect(v1Claim.job.model3dResume?.posePreset).toBe("a-pose");
+
+    // Retrying the exact same original operationId & input (with NO explicit posePreset) under v2 MUST NOT throw fingerprint mismatch!
+    const retried = claimModel3dSubmission({
+      projectId: "proj-v1-upgrade",
+      config,
+      journal,
+      request: rawRequest,
+    });
+    expect(retried.claim.job.jobId).toBe(v1Claim.job.jobId);
+    expect(retried.request.poseEncodingVersion).toBe("humanoid-pose-v1");
+    expect(retried.request.posePreset).toBe("a-pose");
+    expect(retried.request.prompt).toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
+    expect(retried.request.prompt).not.toContain(CANONICAL_HUMANOID_TPOSE_CLAUSE);
+
+    // Brand-new operationId with identical raw input uses new humanoid-pose-v2 (T-Pose default)
+    const fresh = claimModel3dSubmission({
+      projectId: "proj-v1-upgrade",
+      config,
+      journal,
+      request: { ...rawRequest, idempotencyKey: "op-v2-new" },
+    });
+    expect(fresh.request.poseEncodingVersion).toBe(VOXA_HUMANOID_POSE_PROMPT_VERSION);
+    expect(fresh.request.posePreset).toBe("t-pose");
+    expect(fresh.request.prompt).toContain(CANONICAL_HUMANOID_TPOSE_CLAUSE);
   });
 });
 

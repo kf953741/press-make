@@ -166,6 +166,82 @@ describe("Zero-Blender multi-clip GLB animation merging & Draco equivalence", ()
         baseRiggedBytes: rigged.bytes!,
         donors: [{ clipName: "idle", bytes: badBytes }],
       }),
-    ).rejects.toThrow(/0 channels matching/);
+    ).rejects.toThrow(/unmappable target node/);
+  });
+
+  it("maps reordered/swapped skin joints strictly by name & hierarchy instead of joint array index, and fails closed on partial missing tracks or hierarchy mismatches", async () => {
+    const staticTPose = await buildStaticHumanoidGlb({ variant: "t-pose", targetTriangles: 1_200 });
+    const rigged = await runLocalHumanoidAutoRig(staticTPose, { posePreset: "t-pose" });
+    expect(rigged.status).toBe("verified");
+    const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
+
+    // Strip all animations from base
+    const baseDoc = await io.readBinary(new Uint8Array(rigged.bytes!));
+    for (const anim of [...baseDoc.getRoot().listAnimations()]) anim.dispose();
+    const baseRiggedBytes = await io.writeBinary(baseDoc);
+
+    // 1. Donor with swapped skin.joints order (hand_l <-> hand_r, thigh_l <-> thigh_r) and only 1 clip ("light_attack")
+    const reorderedDoc = await io.readBinary(new Uint8Array(rigged.bytes!));
+    for (const anim of [...reorderedDoc.getRoot().listAnimations()]) {
+      if (anim.getName() !== "light_attack") anim.dispose();
+    }
+    const skin = reorderedDoc.getRoot().listSkins()[0]!;
+    const origJoints = skin.listJoints();
+    const swappedJoints = [...origJoints];
+    const idxHandL = origJoints.findIndex((j) => j.getName() === "hand_l");
+    const idxHandR = origJoints.findIndex((j) => j.getName() === "hand_r");
+    expect(idxHandL).toBeGreaterThanOrEqual(0);
+    expect(idxHandR).toBeGreaterThanOrEqual(0);
+    [swappedJoints[idxHandL], swappedJoints[idxHandR]] = [swappedJoints[idxHandR]!, swappedJoints[idxHandL]!];
+    for (const j of origJoints) skin.removeJoint(j);
+    for (const j of swappedJoints) skin.addJoint(j);
+    const reorderedDonorBytes = await io.writeBinary(reorderedDoc);
+
+    const merged = await mergeGlbAnimations({
+      baseRiggedBytes,
+      donors: [{ clipName: "light_attack", bytes: reorderedDonorBytes }],
+    });
+    const outDoc = await io.readBinary(new Uint8Array(merged.bytes));
+    const outAnim = outDoc.getRoot().listAnimations()[0]!;
+    const sourceAnim = reorderedDoc.getRoot().listAnimations()[0]!;
+    expect(outAnim.listChannels().length).toBe(sourceAnim.listChannels().length);
+    // Every channel's target node name in base MUST match the donor channel's target node name (never swapped!)
+    const sourceNames = sourceAnim.listChannels().map((c) => `${c.getTargetNode()!.getName()}:${c.getTargetPath()}`).sort();
+    const outNames = outAnim.listChannels().map((c) => `${c.getTargetNode()!.getName()}:${c.getTargetPath()}`).sort();
+    expect(outNames).toEqual(sourceNames);
+
+    // 2. Donor with 1 unmappable channel alongside valid channels -> MUST fail closed (never silently drop!)
+    const partialDropDoc = await io.readBinary(new Uint8Array(reorderedDonorBytes));
+    const partialAnim = partialDropDoc.getRoot().listAnimations()[0]!;
+    const buf = partialDropDoc.getRoot().listBuffers()[0]!;
+    const ghostNode = partialDropDoc.createNode("GhostExtraBone_99");
+    partialDropDoc.getRoot().getDefaultScene()!.addChild(ghostNode);
+    const ghostSampler = partialDropDoc
+      .createAnimationSampler()
+      .setInput(partialDropDoc.createAccessor().setType("SCALAR").setArray(new Float32Array([0, 0.5])).setBuffer(buf))
+      .setOutput(partialDropDoc.createAccessor().setType("VEC4").setArray(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1])).setBuffer(buf));
+    partialAnim.addSampler(ghostSampler).addChannel(
+      partialDropDoc.createAnimationChannel().setTargetNode(ghostNode).setTargetPath("rotation").setSampler(ghostSampler),
+    );
+    const partialDropBytes = await io.writeBinary(partialDropDoc);
+    await expect(
+      mergeGlbAnimations({
+        baseRiggedBytes,
+        donors: [{ clipName: "light_attack", bytes: partialDropBytes }],
+      }),
+    ).rejects.toThrow(/unmappable target node.*GhostExtraBone_99/);
+
+    // 3. Donor with hierarchy mismatch (animated hand_r reparented under thigh_l) -> MUST fail closed!
+    const badHierDoc = await io.readBinary(new Uint8Array(reorderedDonorBytes));
+    const badHandR = badHierDoc.getRoot().listNodes().find((n) => n.getName() === "hand_r")!;
+    const badThighL = badHierDoc.getRoot().listNodes().find((n) => n.getName() === "thigh_l")!;
+    badThighL.addChild(badHandR);
+    const badHierBytes = await io.writeBinary(badHierDoc);
+    await expect(
+      mergeGlbAnimations({
+        baseRiggedBytes,
+        donors: [{ clipName: "light_attack", bytes: badHierBytes }],
+      }),
+    ).rejects.toThrow(/hierarchy mismatch/i);
   });
 });

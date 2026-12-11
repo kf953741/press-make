@@ -517,7 +517,7 @@ async function callVoxaMcpRpc(
     throw new Model3dProviderError(`Voxa3D MCP ${operation} returned non-JSON response`, {
       category: "protocol",
       confirmedNotExecuted: false,
-      retryable: false,
+      retryable: true,
       httpStatus: response.status,
       ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
     });
@@ -551,7 +551,7 @@ async function callVoxaMcpRpc(
     throw new Model3dProviderError(`Voxa3D MCP ${operation} missing JSON-RPC result`, {
       category: "protocol",
       confirmedNotExecuted: false,
-      retryable: false,
+      retryable: true,
       httpStatus: response.status,
       ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
     });
@@ -655,7 +655,7 @@ export async function callVoxaMcpTool(
     throw new Model3dProviderError(`Voxa3D MCP ${toolName} returned empty payload`, {
       category: "protocol",
       confirmedNotExecuted: false,
-      retryable: false,
+      retryable: true,
       ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
     });
   }
@@ -828,7 +828,10 @@ export function prepareVoxaVehicleRequest(req: Model3dGenerationRequest): Model3
   };
 }
 
-export function prepareVoxaHumanoidTextRequest(req: Model3dGenerationRequest): Model3dGenerationRequest {
+export function prepareVoxaHumanoidTextRequest(
+  req: Model3dGenerationRequest,
+  opts?: { poseEncodingVersion?: string },
+): Model3dGenerationRequest {
   if (req.mode !== "text-to-3d" || req.assetProfile !== "animated-humanoid") return req;
   const composed = composeModel3dPromptForProfile({
     prompt: req.prompt, mode: req.mode, assetProfile: req.assetProfile,
@@ -844,7 +847,7 @@ export function prepareVoxaHumanoidTextRequest(req: Model3dGenerationRequest): M
     ...req,
     prompt: composed.prompt,
     posePreset: composed.posePreset ?? "t-pose",
-    poseEncodingVersion: VOXA_HUMANOID_POSE_PROMPT_VERSION,
+    poseEncodingVersion: opts?.poseEncodingVersion ?? VOXA_HUMANOID_POSE_PROMPT_VERSION,
   };
 }
 
@@ -932,7 +935,7 @@ export async function submitVoxaMcpModel3dJob(
       throw new Model3dProviderError("Voxa3D image_to_3d response missing task id", {
         category: "protocol",
         confirmedNotExecuted: false,
-        retryable: false,
+        retryable: true,
         ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
       });
     }
@@ -966,7 +969,7 @@ export async function submitVoxaMcpModel3dJob(
     throw new Model3dProviderError("Voxa3D text_to_3d response missing task id", {
       category: "protocol",
       confirmedNotExecuted: false,
-      retryable: false,
+      retryable: true,
       ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
     });
   }
