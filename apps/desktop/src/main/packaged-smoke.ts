@@ -1607,16 +1607,13 @@ export async function runPackagedSmokeVerification(
       await api?.openNewProjectModal?.("phaser-2d", "blank");
       const modal = document.getElementById("new-project-modal");
       const name = document.getElementById("inp-new-proj-name");
-      const idea = document.getElementById("inp-new-proj-prompt");
       const confirm = document.getElementById("btn-confirm-new-proj");
       const cancel = document.getElementById("btn-cancel-new-proj");
       const alert = document.getElementById("new-proj-create-error");
       // Set programmatically to exceed the native maxlength and exercise real
       // server-side validation rather than the eager empty-name check.
       const invalidName = "x".repeat(160);
-      const draft = "Make a seaside bicycle game";
       name.value = invalidName;
-      idea.value = draft;
       confirm.click();
       const wasPending = confirm.disabled && cancel.disabled && modal.classList.contains("open");
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -1628,7 +1625,7 @@ export async function runPackagedSmokeVerification(
       const result = {
         wasPending,
         pendingEscapeStayedOpen,
-        retained: name.value === invalidName && idea.value === draft,
+        retained: name.value === invalidName,
         recoverable: modal.classList.contains("open") && !confirm.disabled && !cancel.disabled &&
           !alert?.classList.contains("hidden") && Boolean(alert?.textContent),
         alertIsFocused: document.activeElement === alert,

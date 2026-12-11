@@ -259,12 +259,6 @@ function makeDom() {
     bridgeCasSize: new FakeNode("span"),
     bridgeCasDetail: new FakeNode("span"),
     btnBridgePruneCache: new FakeNode("button"),
-    inpNewProjPrompt: new FakeNode("textarea"),
-    btnNewProjEnhance: new FakeNode("button"),
-    btnNewProjEnhanceUndo: new FakeNode("button"),
-    newProjEnhanceStatus: new FakeNode("div"),
-    newProjEnhanceChars: new FakeNode("span"),
-    chkNewProjAutoEnhance: new FakeNode("input"),
   };
 }
 
