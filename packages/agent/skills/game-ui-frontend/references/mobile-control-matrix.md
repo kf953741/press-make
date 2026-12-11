@@ -29,3 +29,4 @@ keywords: [mobile, touch, gesture, portrait, landscape, fighting, fighter, hud, 
 3. `TITLE_FIGHTER_OCCLUSION`: Title overlay opaque union must cover `<= 35%` of each visible fighter silhouette.
 4. `FIGHTER_HUD_RESPONSE_MISSING`: Fighting HUD must display opposing vitality bars with a real contrasting delayed damage drain trail (`~120ms` hold + `~300ms` ease-out) verified in both DOM and pixels.
 5. `HUMANOID_ACTION_UNRIGGED`: Required humanoid action actors must exhibit real skeletal bone deformation (`activeSource !== "procedural-root"`), never a sliding static statue.
+6. `IN_GAME_SAAS_CARD_SLOP`: In-game choice, upgrade, shop, reward, and settlement cards must not use generic dark rounded Web SaaS boxes (`border-radius: 12–20px` + hairline translucent border) with monochrome stroke-only wireframe `<svg>` icons and no 9-slice/art frame or painted `<img>` badge.

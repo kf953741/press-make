@@ -32,6 +32,7 @@ import {
   evaluateGameControlEmojis,
   evaluateGenericPrimaryChrome,
   evaluateHumanoidActionRig,
+  evaluateInGameSaasCardSlop,
   evaluateMobilePortraitFighterHeight,
   evaluateTitleFighterOcclusion,
   evaluateUiCraftAudit,
@@ -995,5 +996,193 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
       id: "desktop_round_timer_center",
       status: "missing",
     });
+  });
+
+  it("detects IN_GAME_SAAS_CARD_SLOP on AI SaaS dark rounded wireframe cards and has zero false positives on 9-slice/painted-badge cards or frameless HUD", () => {
+    // 1. Typical AI SaaS 3-choice upgrade cards: dark navy rounded box + 1px rgba(255,255,255,0.12) + 36px gray wireframe SVG box + white title/gray subtitle -> 100% caught
+    const saasFindings = evaluateInGameSaasCardSlop(
+      "desktop",
+      "upgrade",
+      [
+        {
+          target: "upgrade-card-1",
+          kind: "upgrade",
+          rectCss: [220, 180, 260, 150],
+          backgroundColor: "rgba(15, 23, 42, 0.88)",
+          backgroundImage: "none",
+          borderImageSource: "none",
+          borderRadiusPx: 16,
+          borderWidthPx: 1,
+          borderColor: "rgba(255, 255, 255, 0.12)",
+          clipPath: "none",
+          hasArtFrameTexture: false,
+          hasPaintedBadgeImage: false,
+          monochromeWireframeSvgCount: 1,
+          hasWireframeIconBox: true,
+          hasWhiteTitleMutedSubtitle: true,
+          siblingCardCount: 3,
+        },
+        {
+          target: "upgrade-card-2",
+          kind: "choice",
+          rectCss: [500, 180, 260, 150],
+          backgroundColor: "rgba(17, 24, 39, 0.72)",
+          backdropFilter: "blur(12px)",
+          borderRadiusPx: 14,
+          borderWidthPx: 1,
+          borderColor: "rgba(148, 163, 184, 0.2)",
+          hasWhiteTitleMutedSubtitle: true,
+          siblingCardCount: 3,
+        },
+      ],
+      "advisory",
+      { tick: 120 },
+    );
+    expect(saasFindings).toHaveLength(2);
+    expect(saasFindings[0]).toMatchObject({
+      code: "IN_GAME_SAAS_CARD_SLOP",
+      severity: "advisory",
+      confidence: "confirmed",
+      target: "upgrade-card-1",
+      threshold: 0,
+    });
+    expect(saasFindings[0]?.message).toContain("generate_ui_skin");
+    expect(saasFindings[0]?.message).toContain("border-image");
+    expect(saasFindings[0]?.message).toContain("<img>");
+    expect(saasFindings[1]?.code).toBe("IN_GAME_SAAS_CARD_SLOP");
+
+    // 2. Art-backed 9-slice border-image, background-image url(), painted <img> badge, chamfered metallic diegetic card, and frameless top HUD -> ZERO false positives!
+    const cleanCards = evaluateInGameSaasCardSlop(
+      "desktop",
+      "upgrade",
+      [
+        {
+          target: "nine-slice-upgrade-card",
+          kind: "upgrade",
+          rectCss: [220, 180, 260, 150],
+          backgroundColor: "rgba(15, 23, 42, 0.88)",
+          borderImageSource: 'url("assets/ui/skin-frame.png")',
+          borderRadiusPx: 16,
+          borderWidthPx: 1,
+          borderColor: "rgba(255, 255, 255, 0.12)",
+          hasWhiteTitleMutedSubtitle: true,
+          siblingCardCount: 3,
+        },
+        {
+          target: "painted-plate-card",
+          kind: "shop",
+          rectCss: [500, 180, 260, 150],
+          backgroundColor: "rgba(15, 23, 42, 0.88)",
+          backgroundImage: 'url("assets/ui/card-plate.webp")',
+          borderRadiusPx: 14,
+          borderWidthPx: 1,
+          borderColor: "rgba(255, 255, 255, 0.14)",
+          siblingCardCount: 3,
+        },
+        {
+          target: "painted-badge-card",
+          kind: "reward",
+          rectCss: [780, 180, 260, 150],
+          backgroundColor: "rgba(15, 23, 42, 0.88)",
+          borderRadiusPx: 14,
+          borderWidthPx: 1,
+          borderColor: "rgba(255, 255, 255, 0.12)",
+          hasPaintedBadgeImage: true,
+          hasWhiteTitleMutedSubtitle: true,
+          siblingCardCount: 3,
+        },
+        {
+          target: "chamfer-metal-card",
+          kind: "upgrade",
+          rectCss: [220, 360, 260, 150],
+          backgroundColor: "rgba(31, 35, 44, 0.94)",
+          clipPath: "polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px)",
+          borderRadiusPx: 2,
+          borderWidthPx: 2,
+          borderColor: "#c8a96e",
+          hasWhiteTitleMutedSubtitle: true,
+          siblingCardCount: 3,
+        },
+        {
+          target: "top-numeric-hud",
+          kind: "panel",
+          rectCss: [16, 12, 240, 64],
+          backgroundColor: "rgba(15, 23, 42, 0.72)",
+          backdropFilter: "blur(8px)",
+          borderRadiusPx: 12,
+          borderWidthPx: 1,
+          borderColor: "rgba(255, 255, 255, 0.12)",
+          isFramelessHud: true,
+        },
+      ],
+      "blocking",
+    );
+    expect(cleanCards).toEqual([]);
+
+    // 3. Visual craft assessment applies deterministic artCohesion deduction while keeping 6-score mean arithmetic intact
+    const p1 = encodePng(64, 36, (x, y) => [((x * 7) % 240) + 10, ((y * 11) % 220) + 20, ((x + y) * 5) % 240, 255]);
+    const p2 = encodePng(64, 36, (x, y) => [(((x + 15) * 9) % 240) + 10, (((y + 9) * 13) % 220) + 20, ((x * 3 + y) * 7) % 240, 255]);
+    const profile: PlaytestProfile = {
+      engineId: "three-3d",
+      skeletonId: "blank",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      uiCraftProfile: "advisory",
+      viewports: [{ id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false }],
+      bootTimeoutMs: 10_000,
+      requiresWebGL: true,
+      requiresPressMakeHook: true,
+      mandatoryAssertions: ["boot_no_errors"],
+      defaultSeed: 1,
+      defaultSceneId: "arena",
+    };
+    const quality = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "v1",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      gameplayVerified: true,
+      frames: { playingPng: p1, actionPng: p2, playingViewport: "desktop", actionViewport: "desktop", playingTick: 10, actionTick: 30, inputExercised: true },
+      runtime: { rendererBackend: "webgl2", lookPreset: "stylized-cel", postProcessActive: true, iblLoaded: true, heroAssetKind: "glb", foregroundBoxCityRatio: 0.05, renderCapabilityTier: "high-desktop", degraded: false },
+    });
+    const baseRun: ViewportQuality = {
+      viewport: "desktop",
+      frames: { playingPng: p1, actionPng: p2, playingViewport: "desktop", actionViewport: "desktop", playingTick: 10, actionTick: 30, inputExercised: true },
+      runtime: { rendererBackend: "webgl2", lookPreset: "stylized-cel", postProcessActive: true, iblLoaded: true, heroAssetKind: "glb", foregroundBoxCityRatio: 0.05, renderCapabilityTier: "high-desktop", degraded: false },
+      capturedFrames: {
+        playing: { path: "frames/quality-desktop-playing.png", sha256Hex: "1".repeat(64), tick: 10 },
+        action: { path: "frames/quality-desktop-action.png", sha256Hex: "2".repeat(64), tick: 30 },
+      },
+      uiCraftViewport: { viewportId: "desktop", phase: "upgrade", cardSurfaces: [] },
+    };
+    const cleanAssessed = assessVisualCraft(profile, quality, [baseRun])!;
+    const slopAssessed = assessVisualCraft(profile, quality, [
+      {
+        ...baseRun,
+        uiCraftViewport: {
+          viewportId: "desktop",
+          phase: "upgrade",
+          cardSurfaces: [
+            {
+              target: "upgrade-card-1",
+              kind: "upgrade",
+              rectCss: [220, 180, 260, 150],
+              backgroundColor: "rgba(15, 23, 42, 0.88)",
+              borderRadiusPx: 16,
+              borderWidthPx: 1,
+              borderColor: "rgba(255, 255, 255, 0.12)",
+              monochromeWireframeSvgCount: 1,
+              hasWireframeIconBox: true,
+              hasWhiteTitleMutedSubtitle: true,
+              siblingCardCount: 3,
+            },
+          ],
+        },
+      },
+    ])!;
+    expect(slopAssessed.uiCraft?.findings.map((f) => f.code)).toContain("IN_GAME_SAAS_CARD_SLOP");
+    expect(slopAssessed.subscores.artCohesion).toBe(Math.max(0, cleanAssessed.subscores.artCohesion - 20));
+    const slopScores = Object.values(slopAssessed.subscores);
+    expect(slopAssessed.score0to100).toBe(Math.round(slopScores.reduce((a, b) => a + b, 0) / slopScores.length));
   });
 });

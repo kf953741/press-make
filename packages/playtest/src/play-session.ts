@@ -6,17 +6,21 @@ import {
   type GameSnapshot,
   type SceneAuditPolicy,
   type SceneAuditViewportReport,
+  type UiCraftReport,
   type ViewportPreset,
 } from "@pressmake/protocol";
 import { decodeStandardPngRgba } from "./png.js";
 import {
+  IN_PAGE_COLLECT_UI_CRAFT_FN,
   IN_PAGE_RUN_SCENE_AUDIT_FN,
   IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
   IN_PAGE_SAMPLE_PURE_CANVAS_FN,
   analyzePngVisualMetrics,
   computePngMotionDelta,
+  evaluateUiCraftAudit,
   evaluateUiLayoutAudit,
   parseSceneAuditViewportReport,
+  type UiCraftViewportInput,
   type UiLayoutAuditIssue,
   type UiLayoutAuditReport,
   type VisualFrameMetrics,
@@ -164,6 +168,7 @@ export interface InspectPlaytestSessionResult {
   interactiveElements: PlaySessionInteractiveElement[];
   uiLayoutAudit?: UiLayoutAuditReport;
   uiLayoutFixHints?: readonly UiLayoutAuditIssue[];
+  uiCraftAudit?: UiCraftReport;
   sceneAudit?: SceneAuditViewportReport;
   hostAudio?: HostAudioObservation;
   consoleErrors: string[];
@@ -1049,10 +1054,11 @@ export class PlaytestSessionLifecycle {
 
     return this.runExclusiveOnSession(args.sessionId, combinedSignal, async (session) => {
       if (combinedSignal?.aborted) throw makeAbortError();
-      const [snapshot, interactiveElements, rawUiAudit, rawCanvasSample, hasSceneProbe, hostAudio] = await Promise.all([
+      const [snapshot, interactiveElements, rawUiAudit, rawUiCraft, rawCanvasSample, hasSceneProbe, hostAudio] = await Promise.all([
         readSnapshotNullable(session.page),
         scanInteractiveElementsSafe(session.page),
         session.page.evaluate(IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN).catch(() => null),
+        session.page.evaluate(IN_PAGE_COLLECT_UI_CRAFT_FN).catch(() => null),
         session.page.evaluate(IN_PAGE_SAMPLE_PURE_CANVAS_FN).catch(() => null),
         session.page
           .evaluate(() => Boolean((window as unknown as { __PRESSMAKE_SCENE_PROBE__?: unknown }).__PRESSMAKE_SCENE_PROBE__))
@@ -1086,6 +1092,30 @@ export class PlaytestSessionLifecycle {
         ...(sceneAudit ? { sceneAudit } : {}),
       });
       const uiLayoutFixHints = uiLayoutAudit?.fixHints;
+      const craftDom = rawUiCraft as
+        | {
+            probeDetected?: boolean;
+            textSamples?: UiCraftViewportInput["textSamples"];
+            primaryControls?: UiCraftViewportInput["primaryControls"];
+            cardSurfaces?: UiCraftViewportInput["cardSurfaces"];
+          }
+        | null;
+      const uiCraftAudit = craftDom?.probeDetected
+        ? evaluateUiCraftAudit({
+            profile: "advisory",
+            artifactDigestHex: session.artifactDigestHex,
+            viewports: [
+              {
+                viewportId: session.viewport,
+                phase: snapshot?.phase ?? "playing",
+                ...(snapshot?.tick !== undefined ? { tick: snapshot.tick } : {}),
+                ...(craftDom.textSamples ? { textSamples: craftDom.textSamples } : {}),
+                ...(craftDom.primaryControls ? { primaryControls: craftDom.primaryControls } : {}),
+                ...(craftDom.cardSurfaces ? { cardSurfaces: craftDom.cardSurfaces } : {}),
+              },
+            ],
+          })
+        : undefined;
 
       return {
         sessionId: session.sessionId,
@@ -1095,6 +1125,7 @@ export class PlaytestSessionLifecycle {
         interactiveElements,
         ...(uiLayoutAudit?.probeDetected ? { uiLayoutAudit } : {}),
         ...(uiLayoutFixHints && uiLayoutFixHints.length > 0 ? { uiLayoutFixHints } : {}),
+        ...(uiCraftAudit && uiCraftAudit.findings.length > 0 ? { uiCraftAudit } : {}),
         ...(sceneAudit ? { sceneAudit } : {}),
         ...(hostAudio ? { hostAudio } : {}),
         consoleErrors: [...session.consoleErrors],

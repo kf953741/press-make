@@ -135,6 +135,7 @@ export type UiCraftProfile = z.infer<typeof UiCraftProfileSchema>;
 export const UiCraftFindingCodeSchema = z.enum([
   "GAME_CONTROL_EMOJI",
   "GENERIC_PRIMARY_CHROME",
+  "IN_GAME_SAAS_CARD_SLOP",
   "TITLE_FIGHTER_OCCLUSION",
   "FIGHTER_HUD_RESPONSE_MISSING",
   "HUMANOID_ACTION_UNRIGGED",

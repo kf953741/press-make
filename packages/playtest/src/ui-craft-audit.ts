@@ -20,12 +20,13 @@ import { computeRectUnionArea, type CssRectTuple } from "./ui-layout-audit.js";
  * (and non-blocking `advisory` mode for other HUDs):
  *   1. `GAME_CONTROL_EMOJI`
  *   2. `GENERIC_PRIMARY_CHROME`
- *   3. `TITLE_FIGHTER_OCCLUSION` (> 35% opaque overlay over visible fighter)
- *   4. `FIGHTER_HUD_RESPONSE_MISSING` (opposing HP + real contrasting delayed drain trail in DOM + pixels)
- *   5. `HUMANOID_ACTION_UNRIGGED` (moving static statue / `procedural-root` on required humanoid actor)
- *   6. `ROUND_TIMER_OFF_CENTER` (painted desktop timer centered over gameplay content)
- *   7. `PORTRAIT_FIGHTER_TOO_SMALL` (visible bound fighter bodies are at least 20% of portrait content height)
- *   8. `FIRST_ACTION_HINT_OVERLAPS_FOCUS` (early touch hint clears fighter bodies)
+ *   3. `IN_GAME_SAAS_CARD_SLOP` (generic dark rounded Web SaaS cards + monochrome wireframe SVGs lacking art frames/badges)
+ *   4. `TITLE_FIGHTER_OCCLUSION` (> 35% opaque overlay over visible fighter)
+ *   5. `FIGHTER_HUD_RESPONSE_MISSING` (opposing HP + real contrasting delayed drain trail in DOM + pixels)
+ *   6. `HUMANOID_ACTION_UNRIGGED` (moving static statue / `procedural-root` on required humanoid actor)
+ *   7. `ROUND_TIMER_OFF_CENTER` (painted desktop timer centered over gameplay content)
+ *   8. `PORTRAIT_FIGHTER_TOO_SMALL` (visible bound fighter bodies are at least 20% of portrait content height)
+ *   9. `FIRST_ACTION_HINT_OVERLAPS_FOCUS` (early touch hint clears fighter bodies)
  */
 
 export interface UiCraftTextSample {
@@ -53,6 +54,34 @@ export interface UiCraftPrimaryControlSample {
   readonly hasNativeChrome?: boolean;
   readonly rectCss?: CssRectTuple;
   readonly labelRectsCss?: readonly CssRectTuple[];
+}
+
+export interface UiCraftCardSurfaceSample {
+  readonly target: string;
+  readonly kind?: "upgrade" | "choice" | "shop" | "reward" | "card" | "dialog" | "settlement" | "panel";
+  readonly rectCss: CssRectTuple;
+  readonly backgroundColor: string;
+  readonly backgroundImage?: string;
+  readonly borderImageSource?: string;
+  readonly backdropFilter?: string;
+  readonly borderRadiusPx?: number;
+  readonly borderWidthPx?: number;
+  readonly borderColor?: string;
+  readonly clipPath?: string;
+  /** True when the card or a visible decorative skin layer uses a raster/9-slice url(...) image. */
+  readonly hasArtFrameTexture?: boolean;
+  /** True when the card renders a loaded painted raster <img> or <canvas> badge/artwork (>= 20x20px). */
+  readonly hasPaintedBadgeImage?: boolean;
+  /** Count of visible monochrome stroke-only small <svg> icons (12..48px) inside the card. */
+  readonly monochromeWireframeSvgCount?: number;
+  /** True when a monochrome wireframe SVG sits inside a 24..60px tinted/gray rounded icon box. */
+  readonly hasWireframeIconBox?: boolean;
+  /** True when the card pairs a bright/white heading with a muted cool-gray subtitle. */
+  readonly hasWhiteTitleMutedSubtitle?: boolean;
+  /** True for frameless/minimal top HUD readouts or shell utility buttons (exempt from card slop). */
+  readonly isFramelessHud?: boolean;
+  /** Count of sibling cards in the same choice/upgrade/shop group. */
+  readonly siblingCardCount?: number;
 }
 
 export interface UiCraftFighterProjection {
@@ -195,6 +224,7 @@ export interface UiCraftViewportInput {
   readonly screenshotSha256Hex?: string;
   readonly textSamples?: readonly UiCraftTextSample[];
   readonly primaryControls?: readonly UiCraftPrimaryControlSample[];
+  readonly cardSurfaces?: readonly UiCraftCardSurfaceSample[];
   readonly titleOcclusion?: UiCraftTitleOcclusionInput;
   readonly fighterHudTrace?: UiCraftFighterHudTrace;
   readonly actorRigDiagnostics?: readonly UiCraftActorRigDiagnostic[];
@@ -390,6 +420,135 @@ export function evaluateGenericPrimaryChrome(
         ...(meta?.screenshotSha256Hex ? { screenshotSha256Hex: meta.screenshotSha256Hex } : {}),
       });
     }
+  }
+  return findings;
+}
+
+function rgbLuma01(rgb: readonly [number, number, number]): number {
+  return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+}
+
+function rgbChroma(rgb: readonly [number, number, number]): number {
+  return Math.max(rgb[0], rgb[1], rgb[2]) - Math.min(rgb[0], rgb[1], rgb[2]);
+}
+
+function isDarkSlateOrGlassRgb(
+  rgba: readonly [number, number, number, number],
+  hasBackdropBlur: boolean,
+): boolean {
+  const [r, g, b, a] = rgba;
+  const minAlpha = hasBackdropBlur ? 0.22 : 0.45;
+  if (a < minAlpha) return false;
+  const luma = rgbLuma01([r, g, b]);
+  const chroma = rgbChroma([r, g, b]);
+  return luma <= 0.28 && chroma <= 68;
+}
+
+function isHairlineTranslucentSaasBorder(
+  borderWidthPx: number,
+  borderColor: string | undefined,
+): boolean {
+  if (!Number.isFinite(borderWidthPx) || borderWidthPx <= 0 || borderWidthPx > 1.5) return false;
+  const parsed = borderColor ? parseCssRgbColor(borderColor) : null;
+  if (!parsed) return false;
+  const [r, g, b, a] = parsed;
+  const luma = rgbLuma01([r, g, b]);
+  const chroma = rgbChroma([r, g, b]);
+  // Classic `1px solid rgba(255,255,255,0.08..0.28)` or muted slate hairline `rgba(148,163,184,0.18)`
+  if (a >= 0.04 && a <= 0.32 && luma >= 0.5 && chroma <= 52) return true;
+  // Opaque/semi-opaque low-contrast dark slate hairline `#1e293b` / `#334155` / `#3f3f46`
+  if (a >= 0.3 && luma >= 0.12 && luma <= 0.42 && chroma <= 36) return true;
+  return false;
+}
+
+/**
+ * Detects generic Web SaaS admin/feature cards masquerading as in-game choice, upgrade, shop,
+ * reward, or settlement cards (dark slate/glass rounded box + no 9-slice/art frame + no painted
+ * badge artwork + monochrome stroke-only wireframe SVG icon or translucent hairline SaaS stack).
+ * Explicitly exempts frameless top HUDs and art-backed (`border-image` / `background-image: url()`
+ * / painted `<img>` badge) game UI surfaces so legitimate game UI earns zero false positives.
+ */
+export function evaluateInGameSaasCardSlop(
+  viewportId: ViewportId,
+  phase: string,
+  cards: readonly UiCraftCardSurfaceSample[],
+  severity: "blocking" | "advisory",
+  meta?: { tick?: number; screenshotRef?: string; screenshotSha256Hex?: string },
+): UiCraftFinding[] {
+  const findings: UiCraftFinding[] = [];
+  for (const card of cards) {
+    if (card.isFramelessHud) continue;
+    const [, , w, h] = card.rectCss;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 96 || h < 56) continue;
+
+    const hasUrlBg = Boolean(card.backgroundImage && /url\(/i.test(card.backgroundImage));
+    const hasUrlBorderImage = Boolean(
+      card.borderImageSource && card.borderImageSource !== "none" && /url\(/i.test(card.borderImageSource),
+    );
+    const hasArtFrame = Boolean(card.hasArtFrameTexture || hasUrlBg || hasUrlBorderImage);
+    const hasPaintedBadge = Boolean(card.hasPaintedBadgeImage);
+    if (hasArtFrame || hasPaintedBadge) continue;
+
+    const hasBackdropBlur = Boolean(card.backdropFilter && /blur\(/i.test(card.backdropFilter));
+    const bgParsed = parseCssRgbColor(card.backgroundColor);
+    const gradColors = hasUrlBg ? [] : extractGradientRgbColors(card.backgroundImage);
+    const bgCandidates = [
+      ...(bgParsed ? [bgParsed] : []),
+      ...gradColors,
+    ];
+    const darkSlateOrGlassBg =
+      bgCandidates.length > 0 && bgCandidates.some((c) => isDarkSlateOrGlassRgb(c, hasBackdropBlur));
+
+    const hasCustomClipPath = Boolean(card.clipPath && card.clipPath !== "none");
+    const radiusPx = Number.isFinite(card.borderRadiusPx) ? Number(card.borderRadiusPx) : 0;
+    const genericRoundedBox = !hasCustomClipPath && radiusPx >= 8 && radiusPx <= 28;
+
+    const hairlineBorder =
+      isHairlineTranslucentSaasBorder(card.borderWidthPx ?? 0, card.borderColor) || hasBackdropBlur;
+    const wireframeSvgCount = Math.max(0, Math.floor(card.monochromeWireframeSvgCount ?? 0));
+    const hasWireframeSvg = wireframeSvgCount >= 1 || card.hasWireframeIconBox === true;
+    const hasWhiteTitleMutedSubtitle = card.hasWhiteTitleMutedSubtitle === true;
+    const siblingCount = Math.max(1, Math.floor(card.siblingCardCount ?? 1));
+    const kind = card.kind ?? "card";
+    const isExplicitCardKind =
+      kind === "upgrade" ||
+      kind === "choice" ||
+      kind === "shop" ||
+      kind === "reward" ||
+      kind === "card" ||
+      kind === "settlement";
+
+    const isWireframeSaasCard = darkSlateOrGlassBg && genericRoundedBox && hasWireframeSvg;
+    const isStackedSaasCard =
+      darkSlateOrGlassBg &&
+      genericRoundedBox &&
+      hairlineBorder &&
+      isExplicitCardKind &&
+      (hasWhiteTitleMutedSubtitle || siblingCount >= 2);
+
+    if (!isWireframeSaasCard && !isStackedSaasCard) continue;
+
+    const signals: string[] = ["dark rounded box", "no 9-slice/art texture"];
+    if (hairlineBorder) signals.push(hasBackdropBlur ? "frosted glass" : "hairline translucent border");
+    if (card.hasWireframeIconBox) signals.push("gray wireframe SVG icon box");
+    else if (wireframeSvgCount >= 1) signals.push("monochrome stroke-only SVG");
+    if (hasWhiteTitleMutedSubtitle) signals.push("white-title/gray-subtitle stack");
+
+    const target = card.target.slice(0, 80);
+    findings.push({
+      code: "IN_GAME_SAAS_CARD_SLOP",
+      severity,
+      confidence: "confirmed",
+      viewportId,
+      phase,
+      target,
+      message: `In-game ${kind} "${target}" uses generic Web SaaS card chrome (${signals.join(", ")}); replace with a world-matched 9-slice frame (pressmake_asset generate_ui_skin / border-image) and painted <img> skill art.`.slice(0, 320),
+      measuredValue: signals.length,
+      threshold: 0,
+      ...(meta?.tick !== undefined ? { tick: meta.tick } : {}),
+      ...(meta?.screenshotRef ? { screenshotRef: meta.screenshotRef } : {}),
+      ...(meta?.screenshotSha256Hex ? { screenshotSha256Hex: meta.screenshotSha256Hex } : {}),
+    });
   }
   return findings;
 }
@@ -1255,6 +1414,7 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
     };
     if (vp.textSamples) vpFindings.push(...evaluateGameControlEmojis(vp.viewportId, phase, vp.textSamples, findingSeverity, meta));
     if (vp.primaryControls) vpFindings.push(...evaluateGenericPrimaryChrome(vp.viewportId, phase, vp.primaryControls, findingSeverity, meta));
+    if (vp.cardSurfaces) vpFindings.push(...evaluateInGameSaasCardSlop(vp.viewportId, phase, vp.cardSurfaces, findingSeverity, meta));
     let phaseMeasured = Boolean(vp.textSamples && vp.primaryControls && vp.frames?.length);
     if (vp.titleOcclusion) {
       const occlusion = evaluateTitleFighterOcclusion(vp.titleOcclusion, findingSeverity);
@@ -1399,6 +1559,7 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
 export const IN_PAGE_COLLECT_UI_CRAFT_FN = String.raw`(() => {
   const textSamples = [];
   const primaryControls = [];
+  const cardSurfaces = [];
   const opaqueOverlays = [];
   const getStyle = (element, pseudo) => getComputedStyle(element, pseudo);
   const cssSize = [document.documentElement.clientWidth, document.documentElement.clientHeight];
@@ -1505,7 +1666,191 @@ export const IN_PAGE_COLLECT_UI_CRAFT_FN = String.raw`(() => {
     opaqueOverlays.push({ target: (element.id || element.getAttribute("data-pm-hud") || element.localName).slice(0, 80),
       rectCss: clippedRect(element), opacity });
   }
-  return { probeDetected: true, textSamples, primaryControls, opaqueOverlays, cssSize };
+  const parseRgbLuma = (color) => {
+    const m = color && color.match(/rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)/i);
+    if (!m) return null;
+    return (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
+  };
+  const cardSelector = [
+    "[data-pm-card]",
+    '[data-pm-surface="card"]',
+    "[data-pm-upgrade-card]",
+    "[data-pm-choice]",
+    "[data-pm-shop-item]",
+    "[data-pm-reward]",
+    '[class*="upgrade-card"]',
+    '[class*="choice-card"]',
+    '[class*="skill-card"]',
+    '[class*="reward-card"]',
+    '[class*="shop-card"]',
+    '[class*="perk-card"]',
+    '[class*="boon-card"]',
+    '[class*="relic-card"]',
+    '[class*="card-option"]',
+    '[role="dialog"] button',
+    '[role="dialog"] [role="button"]',
+    "[data-pm-modal] button",
+  ].join(", ");
+  const shellExcludeSelector = [
+    "[data-pressmake-start]",
+    "[data-pressmake-restart]",
+    "#btn-start",
+    "#btn-restart",
+    "#btn-hud-restart",
+    "[data-pm-hud]",
+    '[data-pm-control="start"]',
+    '[data-pm-control="restart"]',
+    '[data-pm-control="pause"]',
+    '[data-pm-control="resume"]',
+    '[data-pm-control="mute"]',
+  ].join(", ");
+  const rawCards = Array.from(document.querySelectorAll(cardSelector))
+    .slice(0, 64)
+    .filter((el) => {
+      if (!visible(el) || el.matches(shellExcludeSelector) || el.closest("[data-pm-hud]")) return false;
+      const r = clippedRect(el);
+      return r[2] >= 96 && r[3] >= 56;
+    });
+  const cardSet = new Set(rawCards);
+  const leafCards = rawCards.filter((el) => {
+    for (const other of cardSet) {
+      if (other !== el && el.contains(other)) return false;
+    }
+    return true;
+  });
+  const parentCounts = new Map();
+  for (const el of leafCards) {
+    const p = el.parentElement;
+    if (p) parentCounts.set(p, (parentCounts.get(p) || 0) + 1);
+  }
+  for (const el of leafCards.slice(0, 24)) {
+    const st = getStyle(el);
+    const rectCss = clippedRect(el);
+    const target = (
+      el.getAttribute("data-pm-card") ||
+      el.getAttribute("data-pm-choice") ||
+      el.getAttribute("data-pm-upgrade-card") ||
+      el.id ||
+      (typeof el.className === "string" ? el.className.trim().split(/\s+/)[0] : "") ||
+      el.localName
+    ).slice(0, 80);
+    const rawKind = (
+      el.getAttribute("data-pm-card") ||
+      (el.hasAttribute("data-pm-upgrade-card") ? "upgrade" : "") ||
+      (el.hasAttribute("data-pm-choice") ? "choice" : "") ||
+      (el.hasAttribute("data-pm-shop-item") ? "shop" : "") ||
+      (el.hasAttribute("data-pm-reward") ? "reward" : "") ||
+      (typeof el.className === "string" ? el.className : "")
+    ).toLowerCase();
+    const kind = rawKind.includes("upgrade") || rawKind.includes("perk") || rawKind.includes("boon")
+      ? "upgrade"
+      : rawKind.includes("choice") || rawKind.includes("option")
+        ? "choice"
+        : rawKind.includes("shop")
+          ? "shop"
+          : rawKind.includes("reward") || rawKind.includes("relic")
+            ? "reward"
+            : rawKind.includes("settlement") || rawKind.includes("result")
+              ? "settlement"
+              : rawKind.includes("dialog")
+                ? "dialog"
+                : "card";
+    const decoLayers = [
+      el,
+      ...Array.from(el.querySelectorAll(".pm-ui-skin-layer, [data-pm-decorative]")).slice(0, 6),
+    ];
+    let hasArtFrameTexture = false;
+    for (const layer of decoLayers) {
+      if (!visible(layer)) continue;
+      for (const ls of [getStyle(layer), getStyle(layer, "::before"), getStyle(layer, "::after")]) {
+        if (ls.display === "none" || Number(ls.opacity) <= 0.05) continue;
+        if ((ls.backgroundImage && /url\(/i.test(ls.backgroundImage)) ||
+            (ls.borderImageSource && ls.borderImageSource !== "none" && /url\(/i.test(ls.borderImageSource))) {
+          hasArtFrameTexture = true;
+          break;
+        }
+      }
+      if (hasArtFrameTexture) break;
+    }
+    const hasPaintedBadgeImage = Array.from(el.querySelectorAll("img, canvas")).slice(0, 12).some((media) => {
+      if (!visible(media)) return false;
+      const mr = clippedRect(media);
+      if (mr[2] < 20 || mr[3] < 20) return false;
+      if (media.localName === "img") return Boolean(media.complete && media.naturalWidth > 0);
+      return true;
+    });
+    let monochromeWireframeSvgCount = 0;
+    let hasWireframeIconBox = false;
+    for (const svg of Array.from(el.querySelectorAll("svg")).slice(0, 12)) {
+      if (!visible(svg)) continue;
+      const sr = clippedRect(svg);
+      const maxDim = Math.max(sr[2], sr[3]);
+      if (maxDim < 12 || maxDim > 48) continue;
+      let stroked = 0;
+      let filled = 0;
+      const strokeColors = new Set();
+      for (const shape of Array.from(svg.querySelectorAll("path, circle, rect, line, polyline, polygon, ellipse")).slice(0, 32)) {
+        if (!visible(shape)) continue;
+        const sst = getStyle(shape);
+        const hasStroke = sst.stroke && sst.stroke !== "none" && Number(sst.strokeOpacity) > 0.05 && alpha(sst.stroke) > 0.05;
+        const hasFill = sst.fill && sst.fill !== "none" && Number(sst.fillOpacity) > 0.05 && alpha(sst.fill) > 0.05;
+        if (hasStroke) {
+          stroked++;
+          strokeColors.add(sst.stroke);
+        }
+        if (hasFill) filled++;
+      }
+      if (stroked > 0 && filled === 0 && strokeColors.size <= 2) {
+        monochromeWireframeSvgCount++;
+        const box = svg.parentElement;
+        if (box && box !== el && el.contains(box)) {
+          const br = clippedRect(box);
+          const bst = getStyle(box);
+          const boxRadius = parseFloat(bst.borderTopLeftRadius || bst.borderRadius) || 0;
+          const hasBoxSurface = alpha(bst.backgroundColor) > 0.04 || (parseFloat(bst.borderTopWidth) || 0) >= 1;
+          if (br[2] >= 24 && br[2] <= 64 && br[3] >= 24 && br[3] <= 64 && hasBoxSurface && boxRadius >= 4) {
+            hasWireframeIconBox = true;
+          }
+        }
+      }
+    }
+    const textLumas = [];
+    const cardWalker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let tNode;
+    let tCount = 0;
+    while ((tNode = cardWalker.nextNode()) && tCount++ < 32) {
+      const txt = tNode.textContent?.trim();
+      const tParent = tNode.parentElement;
+      if (!txt || !tParent || !visible(tParent)) continue;
+      const luma = parseRgbLuma(getStyle(tParent).color);
+      if (luma !== null) textLumas.push(luma);
+    }
+    const hasWhiteTitleMutedSubtitle =
+      textLumas.length >= 2 &&
+      Math.max(...textLumas) >= 0.72 &&
+      Math.min(...textLumas) <= 0.68 &&
+      Math.max(...textLumas) - Math.min(...textLumas) >= 0.14;
+    cardSurfaces.push({
+      target,
+      kind,
+      rectCss,
+      backgroundColor: st.backgroundColor,
+      backgroundImage: st.backgroundImage,
+      borderImageSource: st.borderImageSource,
+      backdropFilter: st.backdropFilter || st.webkitBackdropFilter || "none",
+      borderRadiusPx: parseFloat(st.borderTopLeftRadius || st.borderRadius) || 0,
+      borderWidthPx: parseFloat(st.borderTopWidth) || 0,
+      borderColor: st.borderTopColor,
+      clipPath: st.clipPath,
+      hasArtFrameTexture,
+      hasPaintedBadgeImage,
+      monochromeWireframeSvgCount,
+      hasWireframeIconBox,
+      hasWhiteTitleMutedSubtitle,
+      siblingCardCount: el.parentElement ? parentCounts.get(el.parentElement) || 1 : 1,
+    });
+  }
+  return { probeDetected: true, textSamples, primaryControls, cardSurfaces, opaqueOverlays, cssSize };
 })()`;
 
 export function measurePrimaryControlPaint(

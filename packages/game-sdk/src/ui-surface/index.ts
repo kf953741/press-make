@@ -38,6 +38,13 @@ export {
 } from "./nine-slice.js";
 
 export {
+  mountDiegeticCardSurface,
+  type DiegeticCardKind,
+  type DiegeticCardSurfaceOptions,
+  type MountedDiegeticCardHandle,
+} from "./diegetic-card.js";
+
+export {
   createFirstActionHint,
   type FirstActionHintController,
   type FirstActionHintCue,

@@ -512,6 +512,18 @@ describe("Project skill mutation and discovery", () => {
     expect(uiEdit.promptMeta.indexedSlugs).not.toContain("game-ui-frontend");
     expect(uiEdit.promptMeta.indexedSlugs).toContain("3d-asset-pipeline");
 
+    const cardUpgradeEdit = resolveInvokedSkills(
+      "重做过关三选一强化卡牌和技能徽章，避免廉价 SaaS 灰框",
+      threeSkills,
+      threeBlank,
+      { turnKind: "edit" },
+    );
+    expect(cardUpgradeEdit.promptMeta.indexedSlugs).not.toContain("game-ui-frontend");
+    expect(cardUpgradeEdit.promptMeta.attachedReferences).toContainEqual(
+      expect.objectContaining({ refSlug: "in-game-diegetic-ui", truncated: false }),
+    );
+    expect(cardUpgradeEdit.promptMeta.truncated).toBe(false);
+
     const explicitEdit = resolveInvokedSkills(
       "Fix prism score bug using $3d-asset-pipeline",
       threeSkills,

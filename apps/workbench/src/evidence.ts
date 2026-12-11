@@ -22,6 +22,7 @@ const QUALITY_CHECK_LABELS: Record<NonNullable<RevisionEvidenceResponse["evidenc
 const UI_CRAFT_FINDING_LABELS: Record<UiCraftFindingCode, string> = {
   GAME_CONTROL_EMOJI: "控件使用了 Emoji 图标",
   GENERIC_PRIMARY_CHROME: "主操作按钮样式过于通用",
+  IN_GAME_SAAS_CARD_SLOP: "游戏内卡片呈廉价 SaaS 灰框风格",
   TITLE_FIGHTER_OCCLUSION: "标题界面遮挡了角色",
   FIGHTER_HUD_RESPONSE_MISSING: "血条受击反馈缺失",
   HUMANOID_ACTION_UNRIGGED: "角色缺少骨骼动作驱动",

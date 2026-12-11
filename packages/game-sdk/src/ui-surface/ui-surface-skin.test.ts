@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  mountDiegeticCardSurface,
   mountNineSliceSkinLayer,
   mountUiSkinBundle,
   mountUniversalUiSurface,
@@ -30,6 +31,12 @@ class MockStyle {
   borderImageSource = "";
   borderImageSlice = "";
   borderImageRepeat = "";
+  borderRadius = "";
+  border = "";
+  backgroundColor = "";
+  clipPath = "";
+  objectFit = "";
+  display = "";
   fontSize = "";
   width = "";
 
@@ -61,6 +68,13 @@ class MockElement {
   hidden = false;
   tabIndex = 0;
   alt = "";
+  src = "";
+
+  get nextSibling(): MockElement | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.children.indexOf(this);
+    return idx >= 0 ? (this.parentNode.children[idx + 1] ?? null) : null;
+  }
 
   constructor(tagName: string, ownerDocument: MockDocument) {
     this.tagName = tagName.toUpperCase();
@@ -388,5 +402,32 @@ describe("@pressmake/game-sdk/ui-surface — Safe 9-Slice & ornament-only Fallba
     expect(replayBtn.focusCount).toBe(2);
 
     surface.unmount();
+  });
+
+  it("mounts diegetic in-game card surfaces with validated 9-slice skin and painted badge <img>, and cleans up on dispose", () => {
+    const doc = new MockDocument();
+    const host = doc.createElement("button") as unknown as HTMLElement;
+
+    const handle = mountDiegeticCardSurface(host, {
+      kind: "upgrade",
+      direction: { preset: "arcade-fighting" },
+      frameSkin: validatedFrame,
+      badgeImageUrl: "assets/ui/badge-overdrive.png",
+      badgeAlt: "Overdrive",
+      badgeSizePx: 52,
+    });
+
+    expect(handle.usesNineSliceArt).toBe(true);
+    expect(host.getAttribute("data-pm-card")).toBe("upgrade");
+    expect(host.getAttribute("data-pm-surface")).toBe("card");
+    expect(handle.frameHandle?.layer.style.borderImageSource).toBe('url("assets/ui/skin-frame.png")');
+    expect(handle.badgeImage?.getAttribute("data-pm-card-badge")).toBe("true");
+    expect(handle.badgeImage?.style.width).toBe("52px");
+    expect(host.style.border).toBe("2px solid #c8a96e");
+
+    handle.dispose();
+    expect(host.getAttribute("data-pm-card")).toBeNull();
+    expect(host.getAttribute("data-pm-surface")).toBeNull();
+    expect((host as unknown as MockElement).children).toHaveLength(0);
   });
 });
