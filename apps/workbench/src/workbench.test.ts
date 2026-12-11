@@ -2120,7 +2120,7 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     vi.unstubAllGlobals();
   });
 
-  it("upgrades #inp-new-proj-prompt to a textarea with no maxlength and includes enhance/undo buttons in index.html", async () => {
+  it("omits redundant idea input controls from New Project Modal while keeping composer enhance buttons in index.html", async () => {
     const buildScriptUrl = new URL("../scripts/build.mjs", import.meta.url).href;
     const { assembleHtmlEntry } = (await import(buildScriptUrl)) as {
       assembleHtmlEntry: () => string;
@@ -2128,11 +2128,16 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     const html = assembleHtmlEntry();
     expect(html).toContain('id="btn-composer-enhance"');
     expect(html).toContain('id="btn-composer-enhance-undo"');
-    expect(html).toContain('id="btn-new-proj-enhance"');
-    expect(html).toContain('id="btn-new-proj-enhance-undo"');
-    const textareaMatch = /<textarea[^>]*id="inp-new-proj-prompt"[^>]*>/i.exec(html);
-    expect(textareaMatch).not.toBeNull();
-    expect(textareaMatch![0]).not.toMatch(/maxlength/i);
+    expect(html).not.toContain('id="inp-new-proj-prompt"');
+    expect(html).not.toContain('id="btn-new-proj-enhance"');
+    expect(html).not.toContain('id="btn-new-proj-enhance-undo"');
+    expect(html).not.toContain('id="chk-new-proj-auto-enhance"');
+    expect(html).not.toContain("Your Game Idea");
+    expect(html).not.toContain("一句话从零做");
+    expect(html).not.toContain("@pressmake/three-runtime");
+    expect(html).toContain('data-i18n="newProj.subtitle"');
+    expect(html).toContain('data-i18n="newProj.modeBlank"');
+    expect(html).toContain('data-i18n="newProj.modeTemplate"');
   });
 
   it("wires #btn-composer-enhance and #btn-composer-enhance-undo with full >10k expanded prompt and 1-click undo", async () => {
@@ -2225,7 +2230,6 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
       dom: {
         ...dom,
         btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance", "is-active"),
-        chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
       } as never,
       desktop: {
         enhancePrompt,
@@ -2361,7 +2365,7 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     );
   });
 
-  it("wires #btn-new-proj-enhance and #btn-new-proj-enhance-undo in New Project Modal without truncation", async () => {
+  it("creates a blank project directly into the workspace from the simplified New Project Modal with bilingual copy", async () => {
     const byId = new Map<string, MockDomNode>();
     const makeEl = (tag: string, id: string, initialClass = "") => {
       const node = new MockDomNode(tag, id);
@@ -2383,9 +2387,6 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
       newProjCreateError: makeEl("p", "new-proj-create-error", "hidden"),
       newProjLocDetails: makeEl("details", "new-proj-loc-details"),
       btnCloseNewProjModal: makeEl("button", "btn-close-new-proj-modal"),
-      inpNewProjPrompt: makeEl("textarea", "inp-new-proj-prompt"),
-      btnNewProjEnhance: makeEl("button", "btn-new-proj-enhance"),
-      btnNewProjEnhanceUndo: makeEl("button", "btn-new-proj-enhance-undo", "hidden"),
       inpNewProjName: makeEl("input", "inp-new-proj-name"),
       newProjStarterGrid: makeEl("div", "new-proj-starter-grid"),
       newProjEngineGrid: makeEl("div", "new-proj-engine-grid"),
@@ -2400,6 +2401,17 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
       btnCancelNewProj: makeEl("button", "btn-cancel-new-proj"),
       btnConfirmNewProj: makeEl("button", "btn-confirm-new-proj"),
       projectsHubModal: makeEl("div", "projects-hub-modal"),
+      exportPopover: makeEl("div", "export-popover"),
+      stageFrame: makeEl("iframe", "stage-frame"),
+      composerInput: makeEl("textarea", "composer-input"),
+      godotStageBanner: makeEl("div", "godot-stage-banner", "hidden"),
+      blankStageBanner: makeEl("div", "blank-stage-banner", "hidden"),
+      blankStageTitle: makeEl("div", "blank-stage-title"),
+      blankStageBadge: makeEl("span", "blank-stage-badge"),
+      blankStageDesc: makeEl("p", "blank-stage-desc"),
+      bridgeCasSection: makeEl("section", "bridge-cas-section"),
+      bridgeCasSize: makeEl("span", "bridge-cas-size"),
+      bridgeCasDetail: makeEl("span", "bridge-cas-detail"),
       btnWelcomeStart: makeEl("button", "btn-welcome-start"),
       btnWelcomeNew: makeEl("button", "btn-welcome-new"),
       btnWelcomeHub: makeEl("button", "btn-welcome-hub"),
@@ -2427,28 +2439,58 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
       btnBridgePruneCache: makeEl("button", "btn-bridge-prune-cache"),
     };
 
-    const expandedModalPrompt = "# 像素网球微缩球场\n" + "娃娃屋切面与光影配方详情。\n".repeat(750);
-    expect(expandedModalPrompt.length).toBeGreaterThan(8_000);
-    const enhancePrompt = vi.fn(async () => ({
-      originalPrompt: "像素微缩 3D 网球",
-      enhancedPrompt: expandedModalPrompt,
-    }));
+    const createdSnap = {
+      projectSessionId: "sess-blank-3d",
+      workspaceDir: "/tmp/pixel-tennis",
+      project: {
+        projectId: "proj-blank-3d",
+        name: "Pixel Tennis",
+        engineId: "three-3d" as const,
+        skeletonId: "blank",
+      },
+      pointers: {
+        previewRev: null,
+        casVersion: 0,
+        updatedAt: new Date().toISOString(),
+      },
+      syncState: {
+        syncedCasVersion: 0,
+        pendingSyncSourceRev: null,
+      },
+      revisions: [],
+      config: null,
+      activeTurn: null,
+      needsRepair: false,
+      busyByOtherProcess: false,
+    };
+    const createManagedProject = vi.fn(async () => createdSnap);
+    const enterWorkspace = vi.fn();
+    const handleComposerSubmit = vi.fn();
+    const addNote = vi.fn();
     const state = createWorkbenchState();
     const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
     const workspace = createProjectsWorkspace({
       dom: dom as never,
       desktop: {
-        enhancePrompt,
+        createManagedProject,
         listEngineCatalog: vi.fn(async () => []),
         listManagedProjects: vi.fn(async () => []),
+        getProjectStorageStats: vi.fn(async () => null),
       } as never,
-      stage: { getAbState: () => null, getCurrentPreview: () => null } as never,
+      stage: {
+        getAbState: () => null,
+        getCurrentPreview: () => null,
+        setAbState: vi.fn(),
+        unmount: vi.fn(async () => {}),
+      } as never,
       shell: {
         isAnyWriteRunning: () => false,
         showToast: vi.fn(),
         updateStatusChrome: vi.fn(),
         isCurrentWorkspaceRevision: () => true,
         setActiveTab: vi.fn(),
+        enterWorkspace,
+        getSurfaceNavGen: () => 1,
         isSyncPendingSnapshot: () => false,
         copyTextWithToast: vi.fn(),
         writeClipboardText: vi.fn(),
@@ -2456,40 +2498,103 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
       state,
       settings: {
         t: i18n.t,
+        getLocale: () => i18n.getLocale(),
         isAiReady: () => true,
         openAiSettingsModal: vi.fn(),
         refreshGodotStatus: vi.fn(async () => null),
+        refreshStudioForProject: vi.fn(),
+        renderGodotUi: vi.fn(),
       } as never,
-      assets: {} as never,
-      exporter: {} as never,
-      preview: {} as never,
-      revisions: {} as never,
-      skills: {} as never,
-      stream: {} as never,
-      tuning: {} as never,
-      turns: {} as never,
+      assets: {
+        syncArtBibleSnapshot: vi.fn(),
+        resetWorkspaceAssets: vi.fn(),
+        renderAssetsPanel: vi.fn(),
+      } as never,
+      exporter: {
+        invalidateProjectOperations: vi.fn(),
+        closeExportFactoryModal: vi.fn(),
+        closeCloudPublishModal: vi.fn(),
+      } as never,
+      preview: {
+        cancelStageRecording: vi.fn(),
+        resetWave3Tools: vi.fn(),
+        setStageMoreOpen: vi.fn(),
+        resetLanPreview: vi.fn(),
+        closeClipStudioModal: vi.fn(),
+        applyStageAspectForSkeleton: vi.fn(),
+      } as never,
+      revisions: {
+        resetRevisionEvidence: vi.fn(),
+        resetWorkspaceCode: vi.fn(),
+        resetDiffFilmstrip: vi.fn(),
+        renderCodeFileTree: vi.fn(),
+        updateCodeEditorChrome: vi.fn(),
+        clearRevisionDiffs: vi.fn(),
+      } as never,
+      skills: {
+        clearProjectSkillDrafts: vi.fn(),
+        resetProjectSkillContext: vi.fn(),
+        refreshProjectSkills: vi.fn(async () => {}),
+      } as never,
+      stream: {
+        clearStaleFailureAttempts: vi.fn(),
+        clearHistory: vi.fn(),
+        clearNotes: vi.fn(),
+        renderStream: vi.fn(),
+        addNote,
+      } as never,
+      tuning: {
+        syncDraftFromSnapshot: vi.fn(),
+        renderTuningPanel: vi.fn(),
+      } as never,
+      turns: {
+        clearPromptQueueAndRetry: vi.fn(),
+        resetComposerAttachments: vi.fn(),
+        drainPromptQueueIfIdle: vi.fn(),
+        handleComposerSubmit,
+      } as never,
     });
     workspace.bindEvents();
-    await workspace.openNewProjectModal("three-3d", "blank", true);
+    await workspace.openNewProjectModal("three-3d", "blank");
+
+    const engineDescriptionsZh = dom.newProjEngineGrid.children.map((card) => card.children[1]?.textContent ?? "");
+    expect(engineDescriptionsZh).toEqual([
+      "纯净 2D 空白画布，轻快流畅，适合横竖屏与像素游戏",
+      "纯净 3D 立体场景，开箱即用，适合赛车、探索与动作游戏",
+    ]);
+    expect(engineDescriptionsZh.join(" ")).not.toContain("@pressmake/three-runtime");
+    expect(dom.btnConfirmNewProj.textContent).toBe("创建空白项目");
+    expect(dom.newProjFootHint.textContent).toBe("进入工作台后即可用对话继续创作。");
+
+    i18n.setLocale("en-US");
+    workspace.refreshNewProjectModalLocale();
+    const engineDescriptionsEn = dom.newProjEngineGrid.children.map((card) => card.children[1]?.textContent ?? "");
+    expect(engineDescriptionsEn).toEqual([
+      "Clean 2D blank canvas for crisp platformers, arcade, and pixel games",
+      "Clean 3D spatial scene ready out of the box for racing, action, and worlds",
+    ]);
+    expect(dom.btnConfirmNewProj.textContent).toBe("Create Blank Project");
+    expect(dom.newProjFootHint.textContent).toBe("Create and iterate via chat once inside the studio.");
 
     dom.inpNewProjName.value = "Pixel Tennis";
-    dom.inpNewProjPrompt.value = "像素微缩 3D 网球";
-    await workspace.handleNewProjectEnhance();
+    dom.btnConfirmNewProj.click();
+    await vi.waitFor(() => {
+      expect(enterWorkspace).toHaveBeenCalledWith({ tab: "game", preserveWelcomePrep: true });
+    });
 
-    expect(enhancePrompt).toHaveBeenCalledWith(
-      expect.objectContaining({
-        prompt: "像素微缩 3D 网球",
-        requestId: expect.any(String),
-        engineId: "three-3d",
-        projectName: "Pixel Tennis",
-      }),
+    expect(createManagedProject).toHaveBeenCalledWith({
+      name: "Pixel Tennis",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      autoBootstrapV1: false,
+    });
+    expect(dom.newProjectModal.classList.contains("open")).toBe(false);
+    expect(handleComposerSubmit).not.toHaveBeenCalled();
+    expect(addNote).toHaveBeenCalledWith(
+      "agent",
+      expect.stringContaining("Pixel Tennis"),
+      expect.objectContaining({ subtext: expect.stringContaining("在下方输入游戏创意") }),
     );
-    expect(dom.inpNewProjPrompt.value).toBe(expandedModalPrompt);
-    expect(dom.btnNewProjEnhanceUndo.classList.contains("hidden")).toBe(false);
-
-    dom.btnNewProjEnhanceUndo.click();
-    expect(dom.inpNewProjPrompt.value).toBe("像素微缩 3D 网球");
-    expect(dom.btnNewProjEnhanceUndo.classList.contains("hidden")).toBe(true);
   });
 
   it("keeps newer project storage stats when an earlier refresh resolves last", async () => {
@@ -2649,7 +2754,6 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
       btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance", "is-active"),
       btnComposerEffort: makeEl("button", "btn-composer-effort"),
       btnComposerEnhanceUndo: makeEl("button", "btn-composer-enhance-undo", "hidden"),
-      chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
       btnModeExecute: makeEl("button", "btn-mode-execute", "active"),
       btnModePlan: makeEl("button", "btn-mode-plan"),
       composerPlanBanner: makeEl("div", "composer-plan-banner", "hidden"),
@@ -2871,7 +2975,6 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
       btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance"),
       btnComposerEffort: makeEl("button", "btn-composer-effort"),
       btnComposerEnhanceUndo: makeEl("button", "btn-composer-enhance-undo", "hidden"),
-      chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
       btnModeExecute: makeEl("button", "btn-mode-execute", "active"),
       btnModePlan: makeEl("button", "btn-mode-plan"),
       composerPlanBanner: makeEl("div", "composer-plan-banner", "hidden"),
@@ -3792,7 +3895,6 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
       btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance"),
       btnComposerEffort: makeEl("button", "btn-composer-effort"),
       btnComposerEnhanceUndo: makeEl("button", "btn-composer-enhance-undo", "hidden"),
-      chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
       btnModeExecute: makeEl("button", "btn-mode-execute", "active"),
       btnModePlan: makeEl("button", "btn-mode-plan"),
       composerPlanBanner: makeEl("div", "composer-plan-banner", "hidden"),

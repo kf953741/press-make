@@ -795,7 +795,7 @@ it("restores a cancelled workspace-entry Home reference from IndexedDB after rel
   }
 }, 45_000);
 
-it("keeps a new 3D brief original and sends it to project storage through preload", async () => {
+it("creates a blank 3D project directly from the simplified New Project Modal without an idea input", async () => {
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -804,17 +804,18 @@ it("keeps a new 3D brief original and sends it to project storage through preloa
     await Promise.all([routeBuiltWorkbench(page, activity), installFixtureHost(page, activity)]);
     await page.goto(WORKBENCH_ORIGIN);
     await page.locator("#btn-welcome-start").click();
-    const prompt = "做一个在沙丘里滑沙救人的 3D 游戏";
-    await page.locator("#inp-new-proj-prompt").fill(prompt);
+    await page.locator('[data-starter-mode="blank"]').click();
+    expect(await page.locator("#inp-new-proj-prompt").count()).toBe(0);
     expect(await page.locator('[data-starter-mode="blank"]').getAttribute("aria-pressed")).toBe("true");
+    await page.locator("#new-proj-engine-grid .engine-card", { hasText: "Three.js 3D" }).click();
     await page.locator("#btn-confirm-new-proj").click();
     await expect.poll(() => activity.find(call => call.kind === "create")?.request).toEqual({
-      name: "My 3D Game", engineId: "three-3d", skeletonId: "blank", initialPrompt: prompt, autoBootstrapV1: false,
+      name: "My 3D Game", engineId: "three-3d", skeletonId: "blank", autoBootstrapV1: false,
     });
   } finally { await browser.close(); }
 });
 
-it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefills the new composer once", async mode => {
+it.each(["blank", "template"] as const)("keeps the explicit %s starter and enters the workspace cleanly", async mode => {
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   let resolve!: () => void;
@@ -827,29 +828,21 @@ it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefi
     await page.locator("#btn-welcome-start").click();
     if (mode === "blank") {
       await page.locator("#new-proj-template-grid .pm-arcade-blank-card").click();
-    }
-    const idea = page.locator("#inp-new-proj-prompt");
-    const prompt = "做一个在沙丘里滑沙救人的 3D 游戏";
-    await idea.fill(prompt);
-    if (mode === "template") {
+      expect(await page.locator('[data-starter-mode="blank"]').getAttribute("aria-pressed")).toBe("true");
+      await page.locator("#new-proj-engine-grid .engine-card", { hasText: "Three.js 3D" }).click();
+    } else {
       await page.locator('[data-starter-mode="template"]').click();
       await page.locator('[data-skeleton-id="sunlit-cove"]').click();
-      await idea.fill(prompt + "，加上风筝");
       expect(await page.locator('[data-skeleton-id="sunlit-cove"]').getAttribute("aria-pressed")).toBe("true");
-    } else {
-      expect(await page.locator('[data-starter-mode="blank"]').getAttribute("aria-pressed")).toBe("true");
     }
-    const expectedDraft = await idea.inputValue();
     await page.locator("#btn-confirm-new-proj").click();
     await expect.poll(() => activity.find(call => call.kind === "create")?.request).toEqual({
       name: mode === "blank" ? "My 3D Game" : "Sunlit Cove",
       engineId: mode === "blank" ? "three-3d" : "phaser-2d",
       skeletonId: mode === "blank" ? "blank" : "sunlit-cove", autoBootstrapV1: false,
-      ...(mode === "blank" ? { initialPrompt: expectedDraft } : {}),
     });
     const composer = page.locator("#composer-input");
-    await expect.poll(() => composer.inputValue()).toBe(expectedDraft);
-    await composer.fill("");
+    await expect.poll(() => composer.inputValue()).toBe("");
     resolve();
     if (mode === "template") {
       const stage = page.frameLocator("#stage-frame");
@@ -874,7 +867,7 @@ it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefi
   }
 });
 
-it("starts the original AI turn once when a connected creator submits a brief", async () => {
+it("starts the original AI turn once when a connected creator creates a blank project and submits a brief in studio", async () => {
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -884,11 +877,14 @@ it("starts the original AI turn once when a connected creator submits a brief", 
     await page.goto(WORKBENCH_ORIGIN);
     await page.locator("#btn-welcome-start").click();
     await page.locator("#new-proj-template-grid .pm-arcade-blank-card").click();
+    await page.locator("#new-proj-engine-grid .engine-card", { hasText: "Three.js 3D" }).click();
+    await page.getByRole("button", { name: "创建空白项目", exact: true }).click();
+    await expect.poll(() => activity.find(c => c.kind === "create")?.request).toMatchObject({ engineId: "three-3d", skeletonId: "blank" });
+    expect(activity.filter(c => c.kind === "turn")).toHaveLength(0);
     const prompt = "做一个小型 3D 雕塑工作室";
-    await page.locator("#inp-new-proj-prompt").fill(prompt);
-    await page.getByRole("button", { name: "创建并开始生成", exact: true }).click();
+    await page.locator("#composer-input").fill(prompt);
+    await page.locator("#btn-composer-send").click();
     await expect.poll(() => activity.filter(c => c.kind === "turn").map(c => c.request.prompt)).toEqual([prompt]);
-    expect(activity.find(c => c.kind === "create")?.request).toMatchObject({ engineId: "three-3d", skeletonId: "blank", initialPrompt: prompt });
     await page.locator(".proof-line:not(.rev-diff-btn)").first().click();
     await page.getByRole("button", { name: "用试玩画面打磨" }).click();
     await expect.poll(() => activity.filter(c => c.kind === "turn").at(1)?.request.userAttachments?.map(a => a.name)).toEqual([
