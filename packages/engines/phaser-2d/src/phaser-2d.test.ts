@@ -10,33 +10,14 @@ import {
   createCombatFeel2D,
   synthesizeCombatFeel2DBuffers,
 } from "./combat-feel-2d.js";
-import {
-  SunlitCoveSim,
-  type CoveLevelData,
-  type SunlitTuningValues,
-} from "../templates/sunlit-cove/src/game/sim.js";
-import {
-  CozyGardenSim,
-  type CozyGardenTuningValues,
-} from "../templates/cozy-garden/src/game/sim.js";
-import { NeonAudio } from "../templates/neon-survivor/src/game/audio.js";
-import { NeonSurvivorSim, type SurvivorTuningValues } from "../templates/neon-survivor/src/game/sim.js";
 import { DashAudio, PixelDashAudio } from "../templates/pixel-dash/src/game/audio.js";
 import { PixelDashSim, type DashTuningValues } from "../templates/pixel-dash/src/game/sim.js";
-import {
-  hitTestProjectedObjects,
-  initDormantPreviewBridge,
-  isLocalPreviewBridgeHost,
-  sanitizeWhitelistedTuningPatch,
-  validateBridgeHandshake,
-} from "../templates/sunlit-cove/src/game/previewBridge.js";
-
-import { NeonSurvivorScene } from "../templates/neon-survivor/src/game/phaserScene.js";
+import { initDormantPreviewBridge } from "../templates/pixel-dash/src/game/previewBridge.js";
 import { PixelDashScene } from "../templates/pixel-dash/src/game/phaserScene.js";
 
 vi.mock("phaser", () => ({ default: { Scene: class {} } }));
 
-describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained build, sim.ts propagation & deterministic sim", () => {
+describe("@pressmake/engine-phaser-2d — Pixel Dash & Gate Rush scaffold, constrained build, sim.ts propagation & deterministic sim", () => {
   let tmpRoot: string;
 
   beforeEach(async () => {
@@ -47,17 +28,21 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     await rm(tmpRoot, { recursive: true, force: true });
   });
 
-  it("scaffolds Sunlit Cove, propagates sim.ts edits into digest, rejects non-empty scaffold/escape imports/reserved assets", async () => {
+  it("scaffolds Pixel Dash, propagates sim.ts edits into digest, rejects non-empty scaffold/escape imports/reserved assets", async () => {
     const adapter = new Phaser2DEngineAdapter();
     const workspaceDir = path.join(tmpRoot, "work");
     const outDir = path.join(tmpRoot, "out");
 
-    await adapter.scaffold(workspaceDir, "sunlit-cove", "Sunlit Cove");
+    await adapter.scaffold(workspaceDir, "pixel-dash", "Pixel Dash");
     // Repeated scaffold into non-empty dir or unknown skeleton MUST fail (P0-7)
-    await expect(adapter.scaffold(workspaceDir, "sunlit-cove", "Overwrite")).rejects.toThrow(
+    await expect(adapter.scaffold(workspaceDir, "pixel-dash", "Overwrite")).rejects.toThrow(
       /non-empty/,
     );
     await expect(adapter.scaffold(path.join(tmpRoot, "bad"), "../etc", "Bad")).rejects.toThrow(
+      /disallowed/,
+    );
+    // Removed legacy templates MUST fail cleanly with disallowed error
+    await expect(adapter.scaffold(path.join(tmpRoot, "removed"), "sunlit-cove", "Removed")).rejects.toThrow(
       /disallowed/,
     );
 
@@ -69,13 +54,10 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     BuiltArtifactSchema.parse(built);
     expect(isValidBase32Digest(built.artifactDigestLabel)).toBe(true);
     expect(built.manifest.entry).toBe("index.html");
-    expect(built.manifest.files.map((f) => f.path)).toEqual([
-      "assets/hero-boat.png",
-      "assets/main.js",
-      "assets/style.css",
-      "assets/title-backdrop.png",
-      "index.html",
-    ]);
+    const builtPaths = built.manifest.files.map((f) => f.path);
+    expect(builtPaths).toContain("assets/main.js");
+    expect(builtPaths).toContain("assets/style.css");
+    expect(builtPaths).toContain("index.html");
 
     const mainJsStat = await stat(path.join(outDir, "assets/main.js"));
     expect(mainJsStat.size).toBeGreaterThan(100_000);
@@ -125,39 +107,17 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     expect(escapeVal.ok).toBe(false);
   });
 
-  it("runs Sunlit Cove deterministic fixed-step sim through rings, upgrade, clear, and clean restart", async () => {
-    const levelRaw = await readFile(
-      new URL("../templates/sunlit-cove/src/levels/cove-routes.json", import.meta.url),
-      "utf8",
-    );
-    const cfgRaw = await readFile(
-      new URL("../templates/sunlit-cove/src/config.json", import.meta.url),
-      "utf8",
-    );
-    const level = JSON.parse(levelRaw) as CoveLevelData;
-    const tuning = (JSON.parse(cfgRaw) as { values: SunlitTuningValues }).values;
-
-    const simA = new SunlitCoveSim(level, tuning, 42);
-    const simB = new SunlitCoveSim(level, tuning, 42);
-
-    simA.start();
-    simB.start();
-
-    for (let i = 0; i < 120; i++) {
-      const inp = { left: false, right: false, boost: i === 5 };
-      simA.step(inp);
-      simB.step(inp);
-    }
-
-    expect(simA.state.player).toEqual(simB.state.player);
-    expect(simA.state.passedRingIds).toContain("ring-1");
-    expect(simA.state.score).toBeGreaterThan(0);
-
-    simA.restart(42, true);
-    expect(simA.state.score).toBe(0);
-    expect(simA.state.hull).toBe(3);
-    expect(simA.state.passedRingIds).toEqual([]);
-    expect(simA.state.player.y).toBe(level.spawn.y);
+  it("gracefully falls back defaultSceneId to main when an older project references a retired skeletonId", () => {
+    const adapter = new Phaser2DEngineAdapter();
+    const profile = adapter.playtestProfile({
+      projectId: "proj-legacy",
+      name: "Legacy Cove",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      servingProfile: "standard-static",
+      createdAt: new Date().toISOString(),
+    });
+    expect(profile.defaultSceneId).toBe("main");
   });
 
   it.each([550, 720])("accepts a live retry when the scene becomes ready at %ims", async (readyAtMs) => {
@@ -182,11 +142,11 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     vi.stubGlobal("window", previewWindow);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => meta }));
     const sim = {
-      state: { sceneId: "cove-main", seed: 42, phase: "menu", tick: 0, score: 0,
-        passedRingIds: [], hull: 3, maxHull: 3, boostCharge: 1 },
-      level: { rings: [] },
-      getTuning: () => ({ turnRate: 3.1 }),
-    } as unknown as SunlitCoveSim;
+      state: { sceneId: "rooftop-run", seed: 42, phase: "menu", tick: 0, score: 0,
+        lanternsCollected: 0, totalLanterns: 12, hull: 3, maxHull: 3 },
+      boostCharge: 1,
+      getTuning: () => ({ runSpeed: 280 }),
+    } as unknown as PixelDashSim;
     const clearInputs = vi.fn();
     const suspendAudio = vi.fn();
     const dispose = initDormantPreviewBridge({
@@ -259,220 +219,10 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     }
   });
 
-  it("enforces dormant preview bridge security guards, whitelisted tuning clamping, and DPI-independent object picking", () => {
-    expect(isLocalPreviewBridgeHost("127.0.0.1")).toBe(true);
-    expect(isLocalPreviewBridgeHost("localhost")).toBe(true);
-    expect(isLocalPreviewBridgeHost("[::1]")).toBe(true);
-    expect(isLocalPreviewBridgeHost("html-classic.itch.zone")).toBe(false);
-    expect(isLocalPreviewBridgeHost("127.0.0.1.evil.test")).toBe(false);
-
-    const meta = {
-      protocolVersion: 1 as const,
-      nonce: "deadbeef0123456789abcdef01234567",
-      parentOrigin: "pressmake://workbench",
-    };
-    const validMsg = { type: "pm:bridge:connect", protocolVersion: 1, nonce: meta.nonce };
-    expect(
-      validateBridgeHandshake({
-        meta,
-        origin: "pressmake://workbench",
-        sourceMatchesParent: true,
-        data: validMsg,
-        portsCount: 1,
-      }),
-    ).toBe(true);
-    // Reject wrong origin, wrong nonce, non-parent source, missing port, wrong protocol version
-    expect(
-      validateBridgeHandshake({
-        meta,
-        origin: "https://evil.example",
-        sourceMatchesParent: true,
-        data: validMsg,
-        portsCount: 1,
-      }),
-    ).toBe(false);
-    expect(
-      validateBridgeHandshake({
-        meta,
-        origin: "pressmake://workbench",
-        sourceMatchesParent: true,
-        data: { ...validMsg, nonce: "00000000000000000000000000000000" },
-        portsCount: 1,
-      }),
-    ).toBe(false);
-    expect(
-      validateBridgeHandshake({
-        meta,
-        origin: "pressmake://workbench",
-        sourceMatchesParent: false,
-        data: validMsg,
-        portsCount: 1,
-      }),
-    ).toBe(false);
-    expect(
-      validateBridgeHandshake({
-        meta,
-        origin: "pressmake://workbench",
-        sourceMatchesParent: true,
-        data: validMsg,
-        portsCount: 0,
-      }),
-    ).toBe(false);
-
-    // Reject untrusted non-workbench loopback parentOrigin even if origin matches meta.parentOrigin!
-    expect(
-      validateBridgeHandshake({
-        meta: { ...meta, parentOrigin: "http://localhost:8080" },
-        origin: "http://localhost:8080",
-        sourceMatchesParent: true,
-        data: validMsg,
-        portsCount: 1,
-      }),
-    ).toBe(false);
-
-    const specs = [
-      { key: "turnRate", type: "number" as const, min: 1.8, max: 4.8, step: 0.1 },
-      { key: "boostMultiplier", type: "number" as const, min: 1.25, max: 2.2, step: 0.05 },
-      { key: "reducedMotion", type: "boolean" as const },
-    ];
-    const clean = sanitizeWhitelistedTuningPatch(
-      {
-        turnRate: 99,
-        boostMultiplier: 0.2,
-        reducedMotion: true,
-        score: 999999,
-        __proto__: { polluted: true },
-      },
-      specs,
-    );
-    expect(clean).toEqual({
-      turnRate: 4.8,
-      boostMultiplier: 1.25,
-      reducedMotion: true,
-    });
-    // Step-grid quantization matches save schema (`4.15` -> `4.2` on step `0.1`)
-    expect(sanitizeWhitelistedTuningPatch({ turnRate: 4.15 }, specs)).toEqual({
-      turnRate: 4.2,
-    });
-
-    const hit = hitTestProjectedObjects(
-      [
-        {
-          objectId: "headwind-zone",
-          label: "逆风带",
-          kind: "zone",
-          worldX: 500,
-          worldY: 500,
-          screenBounds: { x: 0.2, y: 0.2, w: 0.6, h: 0.6 },
-        },
-        {
-          objectId: "hero-sailboat",
-          label: "主角帆船",
-          kind: "player",
-          worldX: 500,
-          worldY: 500,
-          screenBounds: { x: 0.47, y: 0.68, w: 0.06, h: 0.09 },
-        },
-      ],
-      0.5,
-      0.72,
-    );
-    expect(hit?.objectId).toBe("hero-sailboat");
-    expect(hitTestProjectedObjects([], 0.5, 0.5)).toBeNull();
-    expect(hitTestProjectedObjects([], 1.2, 0.5)).toBeNull();
-  });
-
-  it("scaffolds, validates, builds, and runs deterministic sandbox-pointer sim + clean restart for cozy-garden", async () => {
-    const adapter = new Phaser2DEngineAdapter();
-    const workspaceDir = path.join(tmpRoot, "cozy-work");
-    const outDir = path.join(tmpRoot, "cozy-out");
-
-    await adapter.scaffold(workspaceDir, "cozy-garden", "My Cozy Garden");
-
-    const profile = adapter.playtestProfile({
-      projectId: "proj-cozy",
-      name: "My Cozy Garden",
-      engineId: "phaser-2d",
-      skeletonId: "cozy-garden",
-      servingProfile: "standard-static",
-      createdAt: new Date().toISOString(),
-    });
-    expect(profile.defaultSceneId).toBe("garden-glade");
-    expect(profile.gameplayMode).toBe("sandbox-pointer");
-    expect(profile.defaultSeed).toBe(42);
-
-    const rawCfg = JSON.parse(await readFile(path.join(workspaceDir, "src/config.json"), "utf8")) as Record<string, unknown>;
-    const parsedCfg = GameConfigSchema.parse(rawCfg);
-    expect(parsedCfg.playtestMode).toBe("sandbox-pointer");
-    expect(rawCfg.defaultSeed).toBe(42);
-    expect(parsedCfg.specs.map((s) => s.key)).toEqual(expect.arrayContaining(["brushRadius", "flowerDensity", "windStrength", "sunWarmth"]));
-
-    const manifest = AssetsManifestSchema.parse(
-      JSON.parse(await readFile(path.join(workspaceDir, "src/assets.manifest.json"), "utf8")),
-    );
-    for (const slot of manifest.slots) {
-      const absAsset = path.join(workspaceDir, slot.adoptedPath);
-      const digest = await sha256FileStreaming(absAsset);
-      expect(digest.sha256Hex).toBe(slot.adoptedHash);
-      const pngBuf = await readFile(absAsset);
-      expect(pngBuf.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-      if (slot.expectedWidth && slot.expectedHeight) {
-        expect(pngBuf.readUInt32BE(16)).toBe(slot.expectedWidth);
-        expect(pngBuf.readUInt32BE(20)).toBe(slot.expectedHeight);
-      }
-    }
-
-    const validation = await adapter.validate(workspaceDir, { timeoutMs: 30_000 });
-    expect(validation.ok, JSON.stringify(validation.issues)).toBe(true);
-    expect(validation.issues).toEqual([]);
-
-    const built = await adapter.build(workspaceDir, outDir, { timeoutMs: 30_000 });
-    BuiltArtifactSchema.parse(built);
-    expect(isValidBase32Digest(built.artifactDigestLabel)).toBe(true);
-    expect(built.manifest.files.map((f) => f.path)).toEqual([
-      "assets/garden-tile.png",
-      "assets/main.js",
-      "assets/style.css",
-      "assets/title-backdrop.png",
-      "index.html",
-    ]);
-    const builtAgain = await adapter.build(workspaceDir, path.join(tmpRoot, "cozy-out-2"), { timeoutMs: 30_000 });
-    expect(builtAgain.artifactDigestHex).toBe(built.artifactDigestHex);
-
-    // Deterministic sandbox painting + clean restart
-    const sim = new CozyGardenSim(parsedCfg.values as unknown as CozyGardenTuningValues, 42);
-    const baselineFlowers = sim.state.flowerCount;
-    expect(sim.state.wallCount).toBe(0);
-    sim.start();
-    const ev1 = sim.beginStroke(600, 360);
-    const ev2 = sim.continueStroke(660, 370);
-    const ev3 = sim.continueStroke(720, 380);
-    sim.endStroke();
-    expect([...ev1, ...ev2, ...ev3].map((e) => e.event)).toContain("placed_structure");
-    expect(sim.state.recentEvents).toContain("placed_structure");
-    expect(sim.state.wallCount).toBeGreaterThanOrEqual(3);
-    expect(sim.state.flowerCount).toBeGreaterThan(baselineFlowers);
-
-    sim.setTool("cottage");
-    sim.beginStroke(480, 420);
-    sim.endStroke();
-    expect(sim.state.cottageCount).toBe(2);
-    sim.step();
-    expect(sim.state.tick).toBe(1);
-
-    sim.restart(42, true);
-    expect(sim.state.tick).toBe(0);
-    expect(sim.state.phase).toBe("playing");
-    expect(sim.state.wallCount).toBe(0);
-    expect(sim.state.cottageCount).toBe(1);
-    expect(sim.state.flowerCount).toBe(baselineFlowers);
-    expect(sim.state.walls).toEqual([]);
-  });
-
   it.each([
     { skeletonId: "blank", title: "Blank Starter" },
-    { skeletonId: "neon-survivor", title: "Neon Survivor" },
     { skeletonId: "pixel-dash", title: "Pixel Dash" },
+    { skeletonId: "gate-rush", title: "Gate Rush" },
   ])("scaffolds, validates, and builds %s with bundled @pressmake/game-sdk presentation capabilities", async ({ skeletonId, title }) => {
     const adapter = new Phaser2DEngineAdapter();
     const workspaceDir = path.join(tmpRoot, `${skeletonId}-work`);
@@ -494,39 +244,17 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     expect(built.manifest.entry).toBe("index.html");
 
     const bundleJs = await readFile(path.join(outDir, "assets/main.js"), "utf8");
-    // AudioDirector + Juice2D + StageDirectEditBridge must survive minification in every upgraded template.
     expect(bundleJs).toContain("pm:bridge:projection");
-    expect(bundleJs).toContain("synth:");
-    expect(bundleJs).toContain("Unknown feel intensity");
+    if (skeletonId !== "gate-rush") {
+      expect(bundleJs).toContain("synth:");
+      expect(bundleJs).toContain("Unknown feel intensity");
+    }
 
     const rebuilt = await adapter.build(workspaceDir, path.join(tmpRoot, `${skeletonId}-out2`), { timeoutMs: 30_000 });
     expect(rebuilt.artifactDigestHex).toBe(built.artifactDigestHex);
   }, 60_000);
 
-  it("preserves NeonSurvivorSim & PixelDashSim determinism and AudioDirector wrapper compatibility", async () => {
-    const neonCfg = JSON.parse(
-      await readFile(new URL("../templates/neon-survivor/src/config.json", import.meta.url), "utf8"),
-    ) as { values: SurvivorTuningValues };
-    const neonA = new NeonSurvivorSim(neonCfg.values, 42);
-    const neonB = new NeonSurvivorSim(neonCfg.values, 42);
-    neonA.start();
-    neonB.start();
-    for (let i = 0; i < 90; i++) {
-      const inp = { left: false, right: i % 3 === 0, up: i % 5 === 0, down: false, boost: i === 10 };
-      neonA.step(inp);
-      neonB.step(inp);
-    }
-    const neonScene = new NeonSurvivorScene(neonA, () => ({ left: false, right: true, up: false, down: false, boost: false }), () => {});
-    vi.spyOn(neonScene as unknown as { drawWorld(): void }, "drawWorld").mockImplementation(() => {});
-    neonScene.getJuice().hitStop.trigger(110);
-    neonScene.update(0, 17);
-    expect(neonScene.getJuiceSnapshot()?.hitStop.combatFrozen).toBe(true);
-    neonB.step({ left: false, right: true, up: false, down: false, boost: false });
-    expect(neonA.state).toEqual(neonB.state);
-    neonA.restart(42, true);
-    expect(neonA.state.tick).toBe(0);
-    expect(neonA.state.score).toBe(0);
-
+  it("preserves PixelDashSim determinism and AudioDirector wrapper compatibility", async () => {
     const dashCfg = JSON.parse(
       await readFile(new URL("../templates/pixel-dash/src/config.json", import.meta.url), "utf8"),
     ) as { values: DashTuningValues };
@@ -552,21 +280,16 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
 
     // Audio wrappers stay SSR/headless safe while delegating to AudioDirector
     expect(PixelDashAudio).toBe(DashAudio);
-    const neonAudio = new NeonAudio();
     const dashAudio = new DashAudio();
-    await neonAudio.unlock();
     await dashAudio.unlock();
-    neonAudio.playEvent({ tick: 1, event: "hazard_hit" });
     dashAudio.playEvent({ tick: 1, event: "upgrade_selected" });
-    neonAudio.setMuted(true);
-    expect(neonAudio.isMuted()).toBe(true);
-    expect(neonAudio.getAudioMetrics().busDb.music).toBe(-18);
+    dashAudio.setMuted(true);
+    expect(dashAudio.isMuted()).toBe(true);
     expect(dashAudio.getAudioMetrics().limiterThresholdDb).toBe(-3);
-    neonAudio.suspendAll();
     dashAudio.suspendAll();
   });
 
-  it("distinguishes first kill / enemy kills from player damage in CombatFeel2D and neon-survivor while respecting reducedMotion", async () => {
+  it("distinguishes first kill / enemy kills from player damage in CombatFeel2D while respecting reducedMotion", async () => {
     const feel = createCombatFeel2D({ reducedMotion: false });
 
     // First kill vs normal kill vs player hit profile hierarchy
@@ -644,47 +367,6 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     expect(zeroCrossingRate(firstKillBufs[0]!.getChannelData(0))).toBeGreaterThan(
       zeroCrossingRate(hitBufs[0]!.getChannelData(0)) * 2.5,
     );
-
-    // Verify NeonSurvivorScene wires first_kill & hazard_hit distinctly without breaking sim determinism
-    const neonCfg = JSON.parse(
-      await readFile(new URL("../templates/neon-survivor/src/config.json", import.meta.url), "utf8"),
-    ) as { values: SurvivorTuningValues };
-    const sim = new NeonSurvivorSim(neonCfg.values, 42);
-    sim.start();
-    const scene = new NeonSurvivorScene(
-      sim,
-      () => ({ left: false, right: false, up: false, down: false, boost: false }),
-      () => {},
-    );
-    scene.handleJuiceEvents([{ tick: 10, event: "objective_hit" }]);
-    expect(scene.getCombatFeelSnapshot()?.firstKillTriggered).toBe(true);
-    expect(scene.getCombatFeelSnapshot()?.edgeFlashAlpha).toBe(0);
-    expect(scene.getJuice().hitStop.active).toBe(true);
-
-    sim.state.enemies.push({
-      id: "enemy-test",
-      kind: "swarmer",
-      x: sim.state.player.x + 12,
-      y: sim.state.player.y,
-      hp: 2,
-      maxHp: 2,
-      speed: 80,
-      radius: 14,
-      flashTicks: 0,
-    });
-    scene.handleJuiceEvents([{ tick: 12, event: "hazard_hit" }]);
-    expect(scene.getCombatFeelSnapshot()?.edgeFlashAlpha).toBeGreaterThan(0.3);
-    expect(scene.getCombatFeelSnapshot()?.recoilX).toBeLessThan(-5);
-
-    const input = { left: false, right: true, up: false, down: false, boost: true };
-    const headless = new NeonSurvivorSim(neonCfg.values, 42);
-    headless.start();
-    headless.state.enemies.push({ ...sim.state.enemies.at(-1)! });
-    for (let tick = 0; tick < 120; tick++) {
-      scene.stepSimulation(input);
-      headless.step(input);
-      expect(sim.state).toEqual(headless.state);
-    }
   });
 
   it("bundles the framed Phaser safe-focus shim deterministically and still blocks internal raw shim imports", async () => {

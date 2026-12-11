@@ -69,7 +69,7 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
         targetDir: projectDir,
         name: "Coastal Kart",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const scope = {
@@ -144,8 +144,8 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
       const replay = await host.runFeelABReplay({
         ...scope,
         bookmarkId: "bm-corner-drift",
-        variantA: { turnRate: 2.0 },
-        variantB: { turnRate: 4.5 },
+        variantA: { turnRate: 0.7 },
+        variantB: { turnRate: 1.8 },
       });
       expect(replay.deterministic).toBe(true);
       expect(replay.totalTicks).toBeGreaterThan(50);
@@ -154,8 +154,8 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
       const replayAgain = await host.runFeelABReplay({
         ...scope,
         bookmarkId: "bm-corner-drift",
-        variantA: { turnRate: 2.0 },
-        variantB: { turnRate: 4.5 },
+        variantA: { turnRate: 0.7 },
+        variantB: { turnRate: 1.8 },
       });
       expect(replayAgain.metrics).toEqual(replay.metrics);
       await expect(host.runFeelABReplay({

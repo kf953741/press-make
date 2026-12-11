@@ -584,7 +584,7 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
           targetDir: projDir,
           name: "LAN Production Smoke",
           engineId: "phaser-2d",
-          skeletonId: "sunlit-cove",
+          skeletonId: "pixel-dash",
           autoBootstrapV1: false,
         });
         const projectId = created.project.projectId;
@@ -605,15 +605,15 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         const lan = await host.startLanPreview({
           projectId,
           seed: 77,
-          sceneId: "cove-main",
+          sceneId: "rooftop-run",
         });
         expect(lan.active).toBe(true);
-        expect(lan.url).toMatch(new RegExp(`:${lan.port}/s/[a-f0-9]{32}/\\?seed=77&scene=cove-main$`));
+        expect(lan.url).toMatch(new RegExp(`:${lan.port}/s/[a-f0-9]{32}/\\?seed=77&scene=rooftop-run$`));
         expect(lan.qrSvg).toContain("<svg");
 
         const fbCtx = host.getActiveLanFeedbackContext();
         expect(fbCtx).not.toBeNull();
-        expect(fbCtx!.allowedSceneIds).toContain("cove-main");
+        expect(fbCtx!.allowedSceneIds).toContain("rooftop-run");
         expect(fbCtx!.runtimeSession.getBookmark(fbCtx!.baseBookmarkId)).not.toBeNull();
         const fixed = await host.createFixedVersionSharePayload({ channel: "lan_qr", projectId,
           projectTitle: created.project.name, shareCheckpointId: checkpoint.checkpointId!,
@@ -627,7 +627,7 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
 
         // Production LAN page injects the non-blocking mobile feedback overlay script
         const token = fbCtx!.handle.sessionToken;
-        const pageRes = await fetch(`http://127.0.0.1:${lan.port}/s/${token}/?seed=77&scene=cove-main`);
+        const pageRes = await fetch(`http://127.0.0.1:${lan.port}/s/${token}/?seed=77&scene=rooftop-run`);
         expect(pageRes.status).toBe(200);
         const pageHtml = await pageRes.text();
         expect(pageHtml).toContain(`/s/${token}/__pm_lan_feedback.js`);
@@ -650,7 +650,7 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
             shareId: fbCtx!.handle.sharePayload.shareId,
             shareCheckpointId: fbCtx!.handle.sharePayload.shareCheckpointId,
             artifactDigest: fbCtx!.handle.sharePayload.artifactDigest,
-            sceneId: "cove-main",
+            sceneId: "rooftop-run",
             deviceProfile: "ios_safari_min",
             category: "feel_issue",
             note: "Steering felt slightly twitchy on mobile LAN test",
@@ -664,7 +664,7 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         const inbox = await host.createShareFeedbackService();
         const stored = inbox.getFeedback(submitJson.feedbackId);
         expect(stored).not.toBeNull();
-        expect(stored?.feedback.sceneId).toBe("cove-main");
+        expect(stored?.feedback.sceneId).toBe("rooftop-run");
         expect(stored?.feedback.note).toContain("Steering felt slightly twitchy");
 
         // Fresh disk reload verifies atomic inbox durability + import into trusted RuntimeSession
@@ -679,7 +679,7 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
           fbCtx!.runtimeSession,
           fbCtx!.handle.sharePayload.shareCheckpointId,
         );
-        expect(imported.focusedSceneId).toBe("cove-main");
+        expect(imported.focusedSceneId).toBe("rooftop-run");
 
         // Security checks remain enforced on the production StudioHost LAN server
         const badScene = await fetch(fbCtx!.handle.localFeedbackEndpoint, {

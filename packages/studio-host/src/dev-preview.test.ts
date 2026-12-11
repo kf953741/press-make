@@ -375,7 +375,7 @@ describe("DraftPreviewManager", () => {
     const host = new StudioHost({ playtest: { suiteVersion: "1.0.0", async run() { throw new Error("unused"); } } });
     const workspaceDir = path.join(root, "garden");
     const snap = await host.createProject({
-      targetDir: workspaceDir, name: "Garden draft", skeletonId: "cozy-garden", autoBootstrapV1: false,
+      targetDir: workspaceDir, name: "Dash draft", skeletonId: "pixel-dash", autoBootstrapV1: false,
     });
     const req = {
       projectId: snap.project.projectId, projectSessionId: snap.projectSessionId,
@@ -422,7 +422,7 @@ describe("DraftPreviewManager", () => {
       });
       present.gate.release.resolve();
       const draft = await present.started;
-      expect(draft).toMatchObject({ seed: 42, sceneId: "garden-glade", baseSourceRev: snap.syncState.baselineSourceRev });
+      expect(draft).toMatchObject({ seed: 42, sceneId: "rooftop-run", baseSourceRev: snap.syncState.baselineSourceRev });
       if (draft.superseded) throw new Error("Expected draft");
       expect((await fetch(draft.baseUrl)).status).toBe(200);
       expect(await readdir(observer.sourcesDir)).toEqual(before);

@@ -624,7 +624,7 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
       targetDir: projectDir,
       name: "Viaduct Drift",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
 
@@ -776,7 +776,7 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
       targetDir: otherDir,
       name: "Other",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const recoveredSameHost = await first.host.createProject(createReq);

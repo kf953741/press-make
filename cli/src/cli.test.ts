@@ -152,7 +152,7 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     const audioPath = path.join(projDir, "src/game/audio.ts");
     const origAudio = await readFile(audioPath, "utf8");
     try {
-      await writeFile(audioPath, origAudio.replace("private muted = false;", "private muted = true;"), "utf8");
+      await writeFile(audioPath, origAudio.replace("if (!this.unlockAttempted) return;", "return;"), "utf8");
       const unverifiedJson = runCli(["playtest", projDir, "--seed", "0", "--json", "--require-quality=deliverable"]);
       expect(unverifiedJson.status, unverifiedJson.stderr).toBe(1);
       expect(JSON.parse(unverifiedJson.stdout)).toMatchObject({
@@ -169,8 +169,8 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     expect(commitRes.exitCode, `commit failed:\nSTDOUT:\n${commitRes.stdout}\nSTDERR:\n${commitRes.stderr}`).toBe(0);
     expect(commitRes.stdout).toContain("Committed verified v1");
 
-    // Tune cruiseSpeed -> v2
-    const tuneRes = await runCliCommand(["tune", projDir, "cruiseSpeed=260"]);
+    // Tune runSpeed -> v2
+    const tuneRes = await runCliCommand(["tune", projDir, "runSpeed=320"]);
     expect(tuneRes.exitCode, `tune failed:\nSTDOUT:\n${tuneRes.stdout}\nSTDERR:\n${tuneRes.stderr}`).toBe(0);
     expect(tuneRes.stdout).toContain("Committed v2");
 
@@ -318,9 +318,9 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     const setupHost = new StudioHost({ playtest: mockPlaytest });
     const created = await setupHost.createProject({
       targetDir: projDir,
-      name: "Cloud Cove",
+      name: "Cloud Dash",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const v1 = await setupHost.ensureV1Bootstrapped({ projectId: created.project.projectId });

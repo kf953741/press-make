@@ -36,16 +36,10 @@ import {
 
 export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
   "harbor-post-pilot": "tpl-harbor-post-pilot.webp",
-  "sunlit-cove": "tpl-sunlit-cove.png",
-  "neon-survivor": "tpl-neon-survivor.png",
   "pixel-dash": "tpl-pixel-dash.webp",
   "gate-rush": "tpl-gate-rush.webp",
-  "cozy-garden": "tpl-cozy-garden.webp",
-  "skyward-drift": "tpl-skyward-drift.webp",
-  "voxel-arena": "tpl-voxel-arena.png",
   "reedlight-post": "tpl-reedlight-post.webp",
   "alpine-drift": "tpl-alpine-drift.webp",
-  "sand-kite-rescue": "tpl-sand-kite-rescue.webp",
   "toy-warehouse-night-race": "tpl-toy-warehouse-night-race.webp",
   "unbound-nightline": "tpl-unbound-nightline.webp",
   "lantern-hopper": "tpl-lantern-hopper.webp",

@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   AssetsManifestSchema,
   PersistedEditableDocumentSchema,
+  STUDIO_ENGINE_CATALOG,
   DesignConstraintsSchema,
   GameConfigSchema,
   type BuiltArtifact,
@@ -49,14 +50,11 @@ export interface Phaser2DEngineOptions {
   nodeModulesDir?: string;
 }
 
-const ALLOWED_SKELETONS = new Set(["blank", "sunlit-cove", "neon-survivor", "pixel-dash", "gate-rush", "cozy-garden"]);
+const ALLOWED_SKELETONS = new Set(["blank", "pixel-dash", "gate-rush"]);
 const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   blank: "main",
-  "sunlit-cove": "cove-main",
-  "neon-survivor": "neon-arena",
   "pixel-dash": "rooftop-run",
   "gate-rush": "gate-highway",
-  "cozy-garden": "garden-glade",
 };
 const GAME_SDK_PACKAGE = "@pressmake/game-sdk";
 
@@ -433,7 +431,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     projectName: string,
     opts?: { allowExistingPressMakeDir?: boolean },
   ): Promise<void> {
-    const resolvedSkeleton = skeletonId || "sunlit-cove";
+    const resolvedSkeleton = skeletonId || STUDIO_ENGINE_CATALOG.find((engine) => engine.engineId === this.id)!.defaultSkeletonId;
     if (!ALLOWED_SKELETONS.has(resolvedSkeleton)) {
       throw new Error(
         `Unknown or disallowed phaser-2d skeleton "${resolvedSkeleton}" (allowed: ${[...ALLOWED_SKELETONS].join(", ")})`,
@@ -838,10 +836,9 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
         "restart_resets_state_cleanly",
         "no_horizontal_overflow",
       ],
-      ...(project.skeletonId === "cozy-garden" ? { gameplayMode: "sandbox-pointer" as const } : {}),
       ...(project.skeletonId === "blank" && project.archetypeId ? { gameplayMode: "generic-interactive" as const } : {}),
       defaultSeed: 42,
-      defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "cove-main",
+      defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "main",
     };
   }
 }

@@ -109,11 +109,19 @@ describe("Welcome Remix-First Playable Gallery", () => {
     expect(featured4[0]!.coverImage).toBe("./media/tpl-reedlight-post.webp");
 
     const defaultAll = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 20 });
-    expect(defaultAll.length).toBe(12);
+    expect(defaultAll.length).toBe(6);
+    expect(defaultAll.map((c) => c.skeletonId)).toEqual([
+      "reedlight-post",
+      "unbound-nightline",
+      "toy-warehouse-night-race",
+      "alpine-drift",
+      "pixel-dash",
+      "gate-rush",
+    ]);
     expect(defaultAll.some((c) => c.skeletonId === "harbor-post-pilot")).toBe(false);
     expect(defaultAll.every((c) => c.engineId !== "godot-4")).toBe(true);
-    expect(countSelectableTemplates(undefined, false)).toBe(12);
-    expect(countSelectableTemplates(undefined, true)).toBe(15);
+    expect(countSelectableTemplates(undefined, false)).toBe(6);
+    expect(countSelectableTemplates(undefined, true)).toBe(9);
     expect(
       buildWelcomeRemixCards({
         catalog: [
@@ -170,7 +178,7 @@ describe("Welcome Remix-First Playable Gallery", () => {
 
   it("pairs ALL built-in Web 2D/3D and Godot templates with real 16:9 cover thumbnails and curated remix prompts", () => {
     const allCards = buildWelcomeRemixCards({ godotEnabled: true, filter: "all", maxFeaturedAll: 20 });
-    expect(allCards.length).toBeGreaterThanOrEqual(10);
+    expect(allCards.length).toBe(9);
     expect(allCards.some((c) => c.engineId === "three-3d")).toBe(true);
     expect(allCards.some((c) => c.engineId === "phaser-2d")).toBe(true);
     for (const card of allCards) {
@@ -236,5 +244,55 @@ describe("Welcome Remix-First Playable Gallery", () => {
     expect(remixed).toHaveLength(1);
     expect(remixed[0]!.skeletonId).toBe(cards[1]!.skeletonId);
     expect(remixed[0]!.remixPrompt).toBe(cards[1]!.remixPrompt);
+  });
+
+  it("renders 100% pure English titles and subtitles for all 6 flagship templates in en-US and keeps Chinese in zh-CN", () => {
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new FakeNode(tag),
+    });
+
+    const cards = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 10 });
+    expect(cards).toHaveLength(6);
+
+    const enContainer = new FakeNode("div");
+    renderWelcomeRemixGallery(enContainer as unknown as HTMLElement, cards, {
+      locale: "en-US",
+      onPlay: () => {},
+      onRemix: () => {},
+    });
+    const enArticles = enContainer.findAll((n) => n.tagName === "ARTICLE");
+    expect(enArticles).toHaveLength(6);
+    const enSubtitles = enArticles.map((article) => article.querySelector(".welcome-remix-tag")?.textContent ?? "");
+    const enTitles = enArticles.map((article) => article.querySelector(".welcome-remix-title")?.textContent ?? "");
+    for (const text of [...enTitles, ...enSubtitles]) {
+      expect(text.length).toBeGreaterThan(0);
+      expect(text).not.toMatch(/[\u4e00-\u9fff]/);
+    }
+    expect(enSubtitles).toEqual([
+      "3D · Cozy River Ferry",
+      "3D · Street Racing · Closed Circuit",
+      "3D · Kart Drift Racing",
+      "3D · Alpine Ski Action",
+      "2D · Side-Scrolling Platformer",
+      "2D · 9:16 Legion Campaign",
+    ]);
+
+    const zhContainer = new FakeNode("div");
+    renderWelcomeRemixGallery(zhContainer as unknown as HTMLElement, cards, {
+      locale: "zh-CN",
+      onPlay: () => {},
+      onRemix: () => {},
+    });
+    const zhSubtitles = zhContainer
+      .findAll((n) => n.tagName === "ARTICLE")
+      .map((article) => article.querySelector(".welcome-remix-tag")?.textContent ?? "");
+    expect(zhSubtitles).toEqual([
+      "3D · 休闲摆渡",
+      "3D · 街头竞速 · 闭合赛道",
+      "3D · 卡丁车漂移竞速",
+      "3D · 雪山滑雪动作",
+      "2D · 横版跳跃",
+      "2D · 9:16 战团战役",
+    ]);
   });
 });

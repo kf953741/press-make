@@ -1541,30 +1541,27 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
   it("M9: resolves multi-genre template gallery, 9:16 portrait aspect detection, and starter remix recipes", () => {
     const phaserTemplates = resolveTemplatesForEngine([], "phaser-2d");
     expect(phaserTemplates.map((t) => t.skeletonId)).toEqual([
-      "sunlit-cove",
-      "neon-survivor",
       "pixel-dash",
       "gate-rush",
-      "cozy-garden",
     ]);
     const threeTemplates = resolveTemplatesForEngine([], "three-3d");
-    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena", "reedlight-post", "alpine-drift", "sand-kite-rescue", "toy-warehouse-night-race", "unbound-nightline"]);
+    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["reedlight-post", "alpine-drift", "toy-warehouse-night-race", "unbound-nightline"]);
     const godotTemplates = resolveTemplatesForEngine([], "godot-4");
     expect(godotTemplates.map((t) => t.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
 
     expect(isPortraitSkeleton([], "gate-rush")).toBe(true);
-    expect(isPortraitSkeleton([], "neon-survivor")).toBe(false);
-    expect(isPortraitSkeleton([], "voxel-arena")).toBe(false);
-    expect(isPortraitSkeleton([], "sand-kite-rescue")).toBe(false);
+    expect(isPortraitSkeleton([], "pixel-dash")).toBe(false);
+    expect(isPortraitSkeleton([], "reedlight-post")).toBe(false);
+    expect(isPortraitSkeleton([], "alpine-drift")).toBe(false);
     expect(isPortraitSkeleton([], "blank")).toBe(false);
 
-    expect(findCatalogTemplateBySkeleton([], "voxel-arena")?.defaultSceneId).toBe("voxel-bastion");
+    expect(findCatalogTemplateBySkeleton([], "alpine-drift")?.defaultSceneId).toBe("alpine-ridge");
     expect(findCatalogTemplateBySkeleton([], "reedlight-post")).toMatchObject({
       defaultSceneId: "main",
       coverImage: "./media/tpl-reedlight-post.webp",
     });
-    expect(findCatalogTemplateBySkeleton([], "sand-kite-rescue")).toMatchObject({
-      defaultSceneId: "dune-basin",
+    expect(findCatalogTemplateBySkeleton([], "unbound-nightline")).toMatchObject({
+      defaultSceneId: "nightline",
     });
     expect(resolveStarterPromptRecipes([], "pixel-dash").length).toBeGreaterThanOrEqual(3);
     expect(resolveStarterPromptRecipes([], "blank").length).toBeGreaterThanOrEqual(3);

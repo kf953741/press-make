@@ -137,7 +137,7 @@ describe("Wave B StudioHost wiring — Dual-Track, Share Summary, Godot Plugin R
         targetDir: path.join(root, "cove"),
         name: "Window Size Regression",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
@@ -145,7 +145,7 @@ describe("Wave B StudioHost wiring — Dual-Track, Share Summary, Godot Plugin R
       const baseline = await host.getProjectState();
       const submit = () => host.submitTuningSave({
         ...ids, expectedRevision: 1, expectedCasVersion: baseline.pointers.casVersion,
-        tuningPatch: { turnRate: 4.1, cruiseSpeed: 260, boostMultiplier: 1.75 },
+        tuningPatch: { runSpeed: 310, jumpVelocity: 560 },
       });
       const events: SequencedStudioEvent["event"][] = [];
       const unsubscribe = host.subscribe(({ event }) => events.push(event));
@@ -185,10 +185,14 @@ describe("Wave B StudioHost wiring — Dual-Track, Share Summary, Godot Plugin R
         adapterKind: "mock",
         async run(req) {
           const cfgPath = path.join(req.workspaceDir, "src", "config.json");
-          const raw = JSON.parse(await readFile(cfgPath, "utf8")) as { values: Record<string, number | boolean> };
+          const raw = JSON.parse(await readFile(cfgPath, "utf8")) as {
+            specs?: Array<{ key: string; step?: number }>;
+            values: Record<string, number | boolean>;
+          };
           const firstNumericKey = Object.keys(raw.values).find((k) => typeof raw.values[k] === "number");
           if (firstNumericKey) {
-            raw.values[firstNumericKey] = Number(raw.values[firstNumericKey]) + 1;
+            const step = raw.specs?.find((s) => s.key === firstNumericKey)?.step ?? 1;
+            raw.values[firstNumericKey] = Number(raw.values[firstNumericKey]) + step;
             await writeFile(cfgPath, JSON.stringify(raw, null, 2), "utf8");
           }
           return {

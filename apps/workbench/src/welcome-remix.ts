@@ -23,8 +23,10 @@ export interface WelcomeRemixCardSpec {
   name: string;
   nameZh: string;
   genre: string;
+  genreEn?: string;
   aspect: "16:9" | "9:16";
   tagline: string;
+  taglineEn?: string;
   coverImage: string | null;
   palette: readonly [string, string, string];
   remixPrompt: string;
@@ -55,14 +57,8 @@ const FEATURED_SKELETON_ORDER: readonly string[] = [
   "unbound-nightline",
   "toy-warehouse-night-race",
   "alpine-drift",
-  "neon-survivor",
-  "sunlit-cove",
-  "voxel-arena",
-  "gate-rush",
   "pixel-dash",
-  "cozy-garden",
-  "skyward-drift",
-  "sand-kite-rescue",
+  "gate-rush",
   "lantern-hopper",
   "puzzle-room-3d",
   "forward-plus-3d",
@@ -97,8 +93,10 @@ function collectBaseTemplates(catalog?: readonly StudioEngineCatalogItem[]): Stu
     name: spec.name,
     nameZh: spec.nameZh,
     genre: spec.genre,
+    ...(spec.genreEn ? { genreEn: spec.genreEn } : {}),
     aspect: spec.aspect,
     tagline: spec.tagline,
+    ...(spec.taglineEn ? { taglineEn: spec.taglineEn } : {}),
     defaultSceneId: spec.defaultSceneId,
     ...(spec.coverImage ? { coverImage: spec.coverImage } : {}),
     palette: spec.palette,
@@ -152,8 +150,10 @@ export function buildWelcomeRemixCards(options: BuildWelcomeRemixOptions = {}): 
       name: tpl.name,
       nameZh: tpl.nameZh,
       genre: tpl.genre,
+      ...(tpl.genreEn ? { genreEn: tpl.genreEn } : {}),
       aspect: tpl.aspect,
       tagline: tpl.tagline,
+      ...(tpl.taglineEn ? { taglineEn: tpl.taglineEn } : {}),
       coverImage: resolveTemplateCoverImage(tpl),
       palette: tpl.palette,
       remixPrompt: resolveRemixPromptSuggestion(tpl),
@@ -213,17 +213,18 @@ export function renderWelcomeRemixFilters(
   }
 }
 
-function buildCoverFallback(card: WelcomeRemixCardSpec): HTMLDivElement {
+function buildCoverFallback(card: WelcomeRemixCardSpec, locale: WorkbenchLocale = "zh-CN"): HTMLDivElement {
+  const isEn = locale === "en-US";
   const fallback = document.createElement("div");
   fallback.className = "welcome-remix-fallback-cover";
   const [c0, c1, c2] = card.palette;
   fallback.style.background = `linear-gradient(135deg, ${c0} 0%, ${c1} 58%, ${c2} 100%)`;
   const title = document.createElement("span");
   title.className = "welcome-remix-fallback-title";
-  title.textContent = card.nameZh;
+  title.textContent = isEn ? card.name : card.nameZh;
   const sub = document.createElement("span");
   sub.className = "welcome-remix-fallback-genre";
-  sub.textContent = card.genre;
+  sub.textContent = isEn ? (card.genreEn ?? card.genre) : card.genre;
   fallback.append(title, sub);
   return fallback;
 }
@@ -258,12 +259,12 @@ export function renderWelcomeRemixGallery(
       img.addEventListener("error", () => {
         img.remove();
         if (!media.querySelector(".welcome-remix-fallback-cover")) {
-          media.prepend(buildCoverFallback(card));
+          media.prepend(buildCoverFallback(card, locale));
         }
       });
       media.appendChild(img);
     } else {
-      media.appendChild(buildCoverFallback(card));
+      media.appendChild(buildCoverFallback(card, locale));
     }
 
     // Calm Plan A frosted-glass hover/focus actions (no solid white CTA, no corner badges)
@@ -319,7 +320,8 @@ export function renderWelcomeRemixGallery(
     const sub = document.createElement("div");
     sub.className = "welcome-remix-tag pm-card-sub";
     const dimLabel = engineShortDimensionLabel(card.engineId);
-    const cleanGenre = card.genre.replace(new RegExp(`^${dimLabel}\\s*[·\\-]?\\s*`, "i"), "").trim() || card.genre;
+    const rawGenre = isEn ? (card.genreEn ?? card.genre) : card.genre;
+    const cleanGenre = rawGenre.replace(new RegExp(`^${dimLabel}\\s*[·\\-]?\\s*`, "i"), "").trim() || rawGenre;
     sub.textContent = `${dimLabel} · ${cleanGenre}`;
 
     body.append(title, sub);

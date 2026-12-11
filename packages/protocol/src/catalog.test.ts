@@ -2,25 +2,32 @@ import { describe, expect, it } from "vitest";
 import { CANONICAL_TEMPLATE_CATALOG, STUDIO_ENGINE_CATALOG, findStudioTemplate, resolveArchetypeSkills, resolvePromptStart, routePromptToArchetype } from "./catalog.js";
 
 describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", () => {
-  it("exposes unique skeletons with complete runtime and skill metadata", () => {
+  it("exposes unique skeletons with complete runtime, skill, and English subtitle metadata", () => {
     const ids = CANONICAL_TEMPLATE_CATALOG.map((t) => t.skeletonId);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(ids).toContain("alpine-drift");
-    expect(ids).toContain("sand-kite-rescue");
+    expect(ids).toEqual([
+      "pixel-dash",
+      "gate-rush",
+      "reedlight-post",
+      "alpine-drift",
+      "toy-warehouse-night-race",
+      "unbound-nightline",
+      "lantern-hopper",
+      "puzzle-room-3d",
+      "forward-plus-3d",
+    ]);
     for (const tpl of CANONICAL_TEMPLATE_CATALOG) {
       expect(tpl.runtimePackages.length).toBeGreaterThan(0);
       expect(tpl.recommendedSkills.length).toBeGreaterThan(0);
       expect(tpl.coreVerbs.length).toBeGreaterThan(0);
+      expect(tpl.genreEn).toBeTruthy();
+      expect(tpl.genreEn).not.toMatch(/[\u4e00-\u9fff]/);
+      expect(tpl.taglineEn).toBeTruthy();
+      expect(tpl.taglineEn).not.toMatch(/[\u4e00-\u9fff]/);
     }
   });
 
   it("routes one-sentence Chinese & English prompts to matching high-craft archetypes instead of bare blank", () => {
-    const desert = routePromptToArchetype("做一个在沙海里用风筝滑沙救人的 3D 游戏");
-    expect(desert.engineId).toBe("three-3d");
-    expect(desert.skeletonId).toBe("sand-kite-rescue");
-    expect(desert.runtimePackages).toContain("@pressmake/three-runtime");
-    expect(desert.confidence).toBeGreaterThanOrEqual(0.8);
-
     const aurora = routePromptToArchetype("做一个极光雪场计时赛 3D 游戏", {
       preferIndependent3DRuntime: true,
     });
@@ -83,14 +90,14 @@ it("retains engine and dimension intent, selects whole-word cues, and uses the f
     expect(selected.route.directorHint).toBe(route.directorHint);
     expect(selected.skillSlugs).toEqual(["my-skill", ...route.recommendedSkills]);
   }
-  expect(resolveArchetypeSkills({ engineId: "three-3d", skeletonId: "sand-kite-rescue" }).route.archetypeId).toBe("slope-glide-3d");
+  expect(resolveArchetypeSkills({ engineId: "three-3d", skeletonId: "alpine-drift" }).route.archetypeId).toBe("slope-glide-3d");
 });
 
 it.each([
   ["A pixel-art platformer inside a lighthouse", "phaser-2d", "pixel-dash"],
-  ["A roguelike with a nitro perk and a lighthouse boss", "phaser-2d", "neon-survivor"],
+  ["A roguelike with a nitro perk and a lighthouse boss", "phaser-2d", "blank"],
   ["NFS themed pixel-art side scroller", "phaser-2d", "pixel-dash"],
-  ["A lighthouse garden with planting and irrigation", "phaser-2d", "cozy-garden"],
+  ["A lighthouse garden with planting and irrigation", "phaser-2d", "blank"],
   ["A snowboarding course with an NFS billboard", "three-3d", "alpine-drift"],
   ["Godot4 platformer on rooftops", "godot-4", "lantern-hopper"],
   ["Godot3D snowboarding", "godot-4", "blank"],
@@ -105,10 +112,10 @@ it("starts originals in their chosen medium and respects intentional named remix
   expect(resolvePromptStart("沙漠救援主题的卡牌推理，比较两份日记")).toMatchObject({ engineId: "phaser-2d", skeletonId: "blank" });
   expect(resolvePromptStart("a rescue shelter visual novel by the sea")).toMatchObject({ engineId: "phaser-2d", skeletonId: "blank" });
   expect(resolvePromptStart("3D clay pottery on a wheel")).toMatchObject({ engineId: "three-3d", skeletonId: "blank" });
-  expect(resolvePromptStart("3D Sand Kite Rescue quality for a pottery game").skeletonId).toBe("blank");
-  expect(resolvePromptStart("不要用沙海风筝救援模板，做一个水墨推理游戏").skeletonId).toBe("blank");
-  expect(resolvePromptStart("请使用《沙海风筝救援》模板改成夜景").skeletonId).toBe("sand-kite-rescue");
-  expect(resolvePromptStart("Remix Sand Kite Rescue into a night race").skeletonId).toBe("sand-kite-rescue");
+  expect(resolvePromptStart("3D Alpine Drift quality for a pottery game").skeletonId).toBe("blank");
+  expect(resolvePromptStart("不要用极雪御行模板，做一个水墨推理游戏").skeletonId).toBe("blank");
+  expect(resolvePromptStart("请使用《极雪御行》模板改成夜景").skeletonId).toBe("alpine-drift");
+  expect(resolvePromptStart("Remix Alpine Drift into a night race").skeletonId).toBe("alpine-drift");
   expect(resolvePromptStart("a 3D pottery game", "godot-4").engineId).toBe("godot-4");
 });
 

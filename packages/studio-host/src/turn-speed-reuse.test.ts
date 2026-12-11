@@ -196,7 +196,7 @@ describe("StudioHost in-turn verified playtest reuse & effortMode forwarding", (
       targetDir: projectDir,
       name: "Reuse Hit Game",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await host.ensureV1Bootstrapped({
@@ -297,7 +297,7 @@ describe("StudioHost in-turn verified playtest reuse & effortMode forwarding", (
       targetDir: projectDir,
       name: "Reuse Miss Game",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await host.ensureV1Bootstrapped({
@@ -478,7 +478,7 @@ describe("StudioHost in-turn verified playtest reuse & effortMode forwarding", (
       targetDir: projectDir,
       name: "Reuse FailClosed Game",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await host.ensureV1Bootstrapped({
@@ -1403,7 +1403,7 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
       targetDir: projectDir,
       name: "UiCraft Review Game",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await host.ensureV1Bootstrapped({
@@ -1645,7 +1645,7 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
       targetDir: projectDir,
       name: "Fighting E2E",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await host.ensureV1Bootstrapped({

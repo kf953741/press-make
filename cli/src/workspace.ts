@@ -225,7 +225,7 @@ export async function runCliCommand(
       const route = !explicitSkeleton && promptArg ? resolvePromptStart(promptArg) : null;
       const skeletonId = explicitSkeleton ?? route?.skeletonId;
       const templateMeta = findStudioTemplate(skeletonId);
-      const name = values.get("--name") ?? templateMeta?.name ?? (promptArg ? "Original Game" : "Sunlit Cove");
+      const name = values.get("--name") ?? templateMeta?.name ?? (promptArg ? "Original Game" : "Pixel Dash");
       const { project, workspaceDir } = await initLocalProject({
         targetDir,
         name,

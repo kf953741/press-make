@@ -246,7 +246,7 @@ export async function runGpuPathProbeSmoke(params: {
       })()`,
     );
     const created = (await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.createManagedProject({ name: "GPU Probe Cove", skeletonId: "sunlit-cove", autoBootstrapV1: false })`,
+      `window.pressmakeDesktop.createManagedProject({ name: "GPU Probe Dash", skeletonId: "pixel-dash", autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
     const workspaceReady = (await params.win.webContents.executeJavaScript(
       `(async () => {
@@ -1753,9 +1753,9 @@ export async function runPackagedSmokeVerification(
       JSON.stringify({ ...uiThemeProbe, lightClicked, darkClicked, nativeLightBg, nativeDarkBg }),
     );
 
-    // 4. Zero-key managed Sunlit Cove creation -> instant draft preview BEFORE v1 -> v1 bootstrap via REAL ElectronPlaytestRunner!
+    // 4. Zero-key managed Pixel Dash creation -> instant draft preview BEFORE v1 -> v1 bootstrap via REAL ElectronPlaytestRunner!
     const createdSnap = (await params.win.webContents.executeJavaScript(
-      `window.pressmakeDesktop.createManagedProject({ name: "Smoke Cove", skeletonId: "sunlit-cove", autoBootstrapV1: false })`,
+      `window.pressmakeDesktop.createManagedProject({ name: "Smoke Dash", skeletonId: "pixel-dash", autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
     const missingSessionPreviewBlocked = (await params.win.webContents.executeJavaScript(`(async () => {
       try {
@@ -2924,7 +2924,7 @@ export async function runPackagedSmokeVerification(
     await params.worker.call("createProject", {
       targetDir: existingCliProj,
       name: "Stage1 CLI Project",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await params.worker.call("closeProject");
@@ -3164,16 +3164,16 @@ export async function runPackagedSmokeVerification(
       await legacySrv.close();
     }
 
-    // 24. M3.1 packaged verification: Projects Hub UI + Three.js 3D (`skyward-drift`) build, Playtest, rename & CAS storage stats
+    // 24. M3.1 packaged verification: Projects Hub UI + Three.js 3D (`reedlight-post`) build, Playtest, rename & CAS storage stats
     const projectsHubCheck = startCheck("m3_projects_hub_and_three_3d_preview");
     const threeDir = path.join(smokeTempRoot, "smoke-three-3d");
     try {
       await params.worker.call("closeProject").catch(() => {});
       const threeSnap = await params.worker.call<StudioProjectSnapshot>("createProject", {
         targetDir: threeDir,
-        name: "Skyward Smoke 3D",
+        name: "Reedlight Smoke 3D",
         engineId: "three-3d",
-        skeletonId: "skyward-drift",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       const threeV1 = await params.worker.call<TurnExecutionResult | null>("ensureV1Bootstrapped", {
@@ -3218,25 +3218,25 @@ export async function runPackagedSmokeVerification(
       await params.worker.call("closeProject").catch(() => {});
     }
 
-    const neonDraftCheck = startCheck("neon_survivor_draft_build");
+    const gateDraftCheck = startCheck("gate_rush_draft_build");
     try {
-      const neon = await params.worker.call<StudioProjectSnapshot>("createProject", {
-        targetDir: path.join(smokeTempRoot, "smoke-neon-survivor"),
-        name: "Neon Survivor Smoke",
+      const gate = await params.worker.call<StudioProjectSnapshot>("createProject", {
+        targetDir: path.join(smokeTempRoot, "smoke-gate-rush"),
+        name: "Gate Rush Smoke",
         engineId: "phaser-2d",
-        skeletonId: "neon-survivor",
+        skeletonId: "gate-rush",
         autoBootstrapV1: false,
       });
       const draft = await params.worker.call<BuildDraftPreviewResult>("startDraftPreview", {
-        projectId: neon.project.projectId,
-        projectSessionId: neon.projectSessionId,
+        projectId: gate.project.projectId,
+        projectSessionId: gate.projectSessionId,
         frameAncestorsOrigin: WORKBENCH_ORIGIN,
         seed: 43,
       });
-      if (draft.superseded) throw new Error("Neon Survivor draft build was superseded");
+      if (draft.superseded) throw new Error("Gate Rush draft build was superseded");
       const bundle = await fetch(`${draft.baseUrl}/assets/main.js`);
       const bytes = (await bundle.arrayBuffer()).byteLength;
-      record(neonDraftCheck, bundle.ok && bytes > 0, `HTTP ${bundle.status}, ${bytes} bytes`);
+      record(gateDraftCheck, bundle.ok && bytes > 0, `HTTP ${bundle.status}, ${bytes} bytes`);
     } finally {
       await params.worker.call("closeProject").catch(() => {});
     }

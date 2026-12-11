@@ -166,7 +166,7 @@ describe("@pressmake/studio-host M8 single-file offline HTML export", () => {
         targetDir: projectDir,
         name: "M8 HTML Export Game",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const v1 = await host.ensureV1Bootstrapped({ projectId: initial.project.projectId });

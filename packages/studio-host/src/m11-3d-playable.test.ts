@@ -208,7 +208,7 @@ describe("M11: Procedural 3D (.glb) Prop Workshop & MRAID Playable Ad Single-Fil
         targetDir: projectDir,
         name: "M11 3D Test",
         engineId: "three-3d",
-        skeletonId: "voxel-arena",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       const v1 = await host.ensureV1Bootstrapped({ projectId: created.project.projectId });
@@ -344,7 +344,7 @@ describe("M11: Procedural 3D (.glb) Prop Workshop & MRAID Playable Ad Single-Fil
         targetDir: projectDir,
         name: "Slot adoption",
         engineId: "three-3d",
-        skeletonId: "voxel-arena",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       expect((await host.ensureV1Bootstrapped({ projectId: created.project.projectId }))?.committed).toBe(true);
@@ -432,7 +432,7 @@ describe("M11: Procedural 3D (.glb) Prop Workshop & MRAID Playable Ad Single-Fil
     const host = new StudioHost({ playtest: makePassingPlaytest() });
     try {
       const created = await host.createProject({
-        targetDir: projectDir, name: "Character slot", engineId: "three-3d", skeletonId: "voxel-arena", autoBootstrapV1: false,
+        targetDir: projectDir, name: "Character slot", engineId: "three-3d", skeletonId: "reedlight-post", autoBootstrapV1: false,
       });
       const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
       expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
@@ -598,7 +598,7 @@ describe("M11: Procedural 3D (.glb) Prop Workshop & MRAID Playable Ad Single-Fil
         targetDir: projectDir,
         name: "Inflate 3D Demo",
         engineId: "three-3d",
-        skeletonId: "voxel-arena",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       expect((await host.ensureV1Bootstrapped({ projectId: created.project.projectId }))?.committed).toBe(true);

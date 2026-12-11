@@ -125,7 +125,7 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
     const dbPath = path.join(root, "ledger.sqlite");
 
     const engine = new Three3DEngineAdapter();
-    await engine.scaffold(workspaceDir, "skyward-drift", "Shared Receipt Verification");
+    await engine.scaffold(workspaceDir, "reedlight-post", "Shared Receipt Verification");
 
     const store = new LocalCasStore(casDir);
     await store.init();
@@ -134,7 +134,7 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
       projectId: "proj-shared-receipt",
       name: "Shared Receipt Verification",
       engineId: "three-3d",
-      skeletonId: "skyward-drift",
+      skeletonId: "reedlight-post",
       servingProfile: "standard-static",
       createdAt: new Date().toISOString(),
     };
@@ -252,7 +252,7 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
         targetDir: path.join(root, "studio-game"),
         name: "Promote Complete Document",
         engineId: "three-3d",
-        skeletonId: "skyward-drift",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       const req = {
@@ -494,7 +494,7 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
     const host = new StudioHost({ playtest });
     try {
       const created = await host.createProject({ targetDir: path.join(root, "work"), name: "Cancel promotion",
-        engineId: "three-3d", skeletonId: "skyward-drift", autoBootstrapV1: false });
+        engineId: "three-3d", skeletonId: "reedlight-post", autoBootstrapV1: false });
       const req = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
       expect((await host.ensureV1Bootstrapped(req))?.committed).toBe(true);
       const session = await host.getCreatorSessionState(req);
@@ -556,7 +556,7 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
     const host = new StudioHost({ playtest: createPassingPlaytestExecutor("index-failure") });
     try {
       const created = await host.createProject({ targetDir: path.join(root, "work"), name: "Index failure",
-        engineId: "three-3d", skeletonId: "skyward-drift", autoBootstrapV1: false });
+        engineId: "three-3d", skeletonId: "reedlight-post", autoBootstrapV1: false });
       const req = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
       expect((await host.ensureV1Bootstrapped(req))?.committed).toBe(true);
       const session = await host.getCreatorSessionState(req);

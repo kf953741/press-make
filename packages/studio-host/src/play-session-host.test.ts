@@ -212,7 +212,7 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
       targetDir: projectDir,
       name: "PlaySession Host Demo",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await host.ensureV1Bootstrapped({
@@ -316,7 +316,7 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
       targetDir: projectDir,
       name: "PlaySession Abort Demo",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const snap = await host.getProjectState();

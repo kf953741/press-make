@@ -249,15 +249,15 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
 
     const limits = { timeoutMs: 30_000 };
 
-    // 1. Phaser 2D: fingerprint + validate + build (sunlit-cove template)
+    // 1. Phaser 2D: fingerprint + validate + build (pixel-dash template)
     const phaserAdapter = new Phaser2DEngineAdapter({
       templatesDir: path.join(phaserPkgDir, "templates"),
       nodeModulesDir: engineLibsDir,
     });
     const phaserFingerprint = await phaserAdapter.getCompilationFingerprint();
     expect(phaserFingerprint).toMatch(/^[a-f0-9]{64}$/);
-    const phaserWorkspace = path.join(temp, "phaser-sunlit-cove");
-    await phaserAdapter.scaffold(phaserWorkspace, "sunlit-cove", "Staged Phaser Smoke");
+    const phaserWorkspace = path.join(temp, "phaser-pixel-dash");
+    await phaserAdapter.scaffold(phaserWorkspace, "pixel-dash", "Staged Phaser Smoke");
     const phaserValidation = await phaserAdapter.validate(phaserWorkspace, limits);
     expect(phaserValidation.ok, JSON.stringify(phaserValidation.issues)).toBe(true);
     const phaserBuilt = await phaserAdapter.build(phaserWorkspace, path.join(temp, "phaser-out"), limits);
@@ -274,15 +274,15 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     expect(customPhaserValidation.ok, JSON.stringify(customPhaserValidation.issues)).toBe(true);
     await phaserAdapter.build(customPhaser, path.join(temp, "custom-phaser-out"), limits);
 
-    // 2. Three.js 3D: fingerprint + validate + build (skyward-drift template)
+    // 2. Three.js 3D: fingerprint + validate + build (reedlight-post template)
     const threeAdapter = new Three3DEngineAdapter({
       templatesDir: path.join(threePkgDir, "templates"),
       nodeModulesDir: engineLibsDir,
     });
     const threeFingerprint = await threeAdapter.getCompilationFingerprint();
     expect(threeFingerprint).toMatch(/^[a-f0-9]{64}$/);
-    const threeWorkspace = path.join(temp, "three-skyward-drift");
-    await threeAdapter.scaffold(threeWorkspace, "skyward-drift", "Staged Three Smoke");
+    const threeWorkspace = path.join(temp, "three-reedlight-post");
+    await threeAdapter.scaffold(threeWorkspace, "reedlight-post", "Staged Three Smoke");
     const threeValidation = await threeAdapter.validate(threeWorkspace, limits);
     expect(threeValidation.ok, JSON.stringify(threeValidation.issues)).toBe(true);
     const threeBuilt = await threeAdapter.build(threeWorkspace, path.join(temp, "three-out"), limits);

@@ -460,7 +460,7 @@ describe("StudioHost.runFullShipVerification -> VerificationScheduler + Playwrig
         targetDir: projectDir,
         name: "Legacy Sunlit Cove",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const v1 = await host.ensureV1Bootstrapped({ projectId: created.project.projectId });

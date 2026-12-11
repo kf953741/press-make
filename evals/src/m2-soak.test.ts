@@ -176,21 +176,21 @@ rl.on("line", (line) => {
     }
 
     const promptText = (msg.params.input || []).map((i) => i.text || "").join(" ");
-    const allRateMatches = [...promptText.matchAll(/turnRate=([0-9.]+)/g)];
+    const allRateMatches = [...promptText.matchAll(/runSpeed=([0-9.]+)/g)];
     const targetRateMatch = allRateMatches[allRateMatches.length - 1];
-    const nextTurnRate = targetRateMatch ? Number(targetRateMatch[1]) : 3.5;
+    const nextRunSpeed = targetRateMatch ? Number(targetRateMatch[1]) : 310;
     const emitInlineImage = promptText.includes("with-inline-image");
 
     const ctxReqId = "ctx_" + turnNum;
     pendingCalls.set(ctxReqId, (ctxRes) => {
       const ctxText = ctxRes?.contentItems?.[0]?.text || "";
-      if (!ctxText.includes("hero-boat")) {
+      if (!ctxText.includes("hero-fox")) {
         send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "failed", error: { message: "pressmake_get_stage_context missed src/assets.manifest.json slots" } } } });
         return;
       }
       const tuneReqId = "tune_" + turnNum;
       pendingCalls.set(tuneReqId, () => {
-        send({ method: "item/agentMessage/delta", params: { threadId: tid, turnId, delta: "Codex tuned turnRate=" + nextTurnRate } });
+        send({ method: "item/agentMessage/delta", params: { threadId: tid, turnId, delta: "Codex tuned runSpeed=" + nextRunSpeed } });
         send({
           method: "thread/tokenUsage/updated",
           params: { threadId: tid, turnId, tokenUsage: { last: { inputTokens: 250, outputTokens: 70 } } },
@@ -201,7 +201,7 @@ rl.on("line", (line) => {
             params: {
               threadId: tid,
               turnId,
-              item: { id: "inline_img_" + turnNum, type: "imageGeneration", status: "completed", result: pngB64, revisedPrompt: "Golden lantern sailboat" },
+              item: { id: "inline_img_" + turnNum, type: "imageGeneration", status: "completed", result: pngB64, revisedPrompt: "Neon cyber fox runner" },
             },
           });
         }
@@ -210,7 +210,7 @@ rl.on("line", (line) => {
       send({
         id: tuneReqId,
         method: "item/tool/call",
-        params: { threadId: tid, turnId, callId: tuneReqId, tool: "pressmake_update_tuning_config", arguments: { patch: { turnRate: nextTurnRate } } },
+        params: { threadId: tid, turnId, callId: tuneReqId, tool: "pressmake_update_tuning_config", arguments: { patch: { runSpeed: nextRunSpeed } } },
       });
     });
     send({
@@ -445,8 +445,8 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
         // Turn 1: Zero-key project create + v1 bootstrap
         const created = await host.createProject({
           targetDir: projectDir,
-          name: "Soak Cove 30",
-          skeletonId: "sunlit-cove",
+          name: "Soak Dash 30",
+          skeletonId: "pixel-dash",
           autoBootstrapV1: false,
         });
         const v1 = await host.ensureV1Bootstrapped({
@@ -459,11 +459,11 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
 
         // Turns 2-6: 5 live tuning saves
         const tuningSteps = [
-          { turnRate: 3.3, cruiseSpeed: 230 },
-          { turnRate: 3.6, boostMultiplier: 1.7 },
-          { cruiseSpeed: 260, reducedMotion: true },
-          { turnRate: 3.9, reducedMotion: false },
-          { turnRate: 3.2, cruiseSpeed: 240, boostMultiplier: 1.85 },
+          { runSpeed: 290, jumpVelocity: 540 },
+          { runSpeed: 310, coyoteMs: 140 },
+          { runSpeed: 330, reducedMotion: true },
+          { runSpeed: 350, reducedMotion: false },
+          { runSpeed: 280, jumpVelocity: 560, coyoteMs: 130 },
         ];
         for (let i = 0; i < tuningSteps.length; i++) {
           const st = await host.getProjectState();
@@ -480,26 +480,26 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
 
         // Turns 7-11: 5 Pi BYOK AI turns with multimodal stage screenshot + get_stage_context + update_tuning_config
         activeEngine = "pi";
-        const piRates = [3.4, 3.7, 4.0, 4.2, 3.8];
+        const piRates = [300, 320, 340, 360, 310];
         for (let i = 0; i < piRates.length; i++) {
           const st = await host.getProjectState();
           const target = piRates[i]!;
           faux.setResponses([
             fauxAssistantMessage([fauxToolCall("get_stage_context", {})]),
-            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { turnRate: target } })]),
-            fauxAssistantMessage([fauxText(`Pi adjusted turnRate to ${target}`)]),
+            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { runSpeed: target } })]),
+            fauxAssistantMessage([fauxText(`Pi adjusted runSpeed to ${target}`)]),
           ]);
           const res = await host.submitAgentTurn({
             projectId: st.project.projectId,
             projectSessionId: st.projectSessionId,
-            prompt: `Pi turn ${i + 1}: set turnRate to ${target}`,
+            prompt: `Pi turn ${i + 1}: set runSpeed to ${target}`,
             expectedRevision: st.pointers.previewRev!,
             expectedCasVersion: st.pointers.casVersion,
             stageScreenshotDataUrl: screenshotDataUrl,
             maxAiRepairRounds: 2,
           });
           expect(res.committed, res.errorMessage).toBe(true);
-          expect(res.assistantMessage).toContain(`turnRate to ${target}`);
+          expect(res.assistantMessage).toContain(`runSpeed to ${target}`);
           completedSteps.push(`T${String(i + 7).padStart(2, "0")}:pi-edit-rev${res.revision?.revision}`);
         }
 
@@ -508,7 +508,7 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
           const st = await host.getProjectState();
           const validCfgText = await readFile(path.join(projectDir, "src", "config.json"), "utf8");
           const repairedCfg = JSON.parse(validCfgText);
-          repairedCfg.values.turnRate = 4.1;
+          repairedCfg.values.runSpeed = 350;
           faux.setResponses([
             fauxAssistantMessage([fauxToolCall("write_file", { path: "src/config.json", content: "{BROKEN_JSON" })]),
             fauxAssistantMessage([fauxText("Wrote initial edit")]),
@@ -536,11 +536,11 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
           const st = await host.getProjectState();
           failNextPlaytestOnce = true;
           faux.setResponses([
-            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { cruiseSpeed: 280 } })]),
+            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { runSpeed: 370 } })]),
             fauxAssistantMessage([fauxText("Initial speed boost")]),
             // Repair round 1 response after playtest failure:
-            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { cruiseSpeed: 250 } })]),
-            fauxAssistantMessage([fauxText("Stabilized cruiseSpeed after playtest feedback")]),
+            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { runSpeed: 300 } })]),
+            fauxAssistantMessage([fauxText("Stabilized runSpeed after playtest feedback")]),
           ]);
           const res = await host.submitAgentTurn({
             projectId: st.project.projectId,
@@ -626,21 +626,21 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
         // Turns 16-20: 5 Codex CLI (`codex app-server`) AI turns (migrating from Pi snapshot -> Codex, dynamic tools, turn 20 emits inline generated image!)
         activeEngine = "codex";
         let inlineImgB64 = "";
-        const codexRates = [3.5, 3.8, 4.1, 4.3, 3.6];
+        const codexRates = [300, 320, 340, 360, 310];
         for (let i = 0; i < codexRates.length; i++) {
           const st = await host.getProjectState();
           const withImage = i === codexRates.length - 1 ? " with-inline-image" : "";
           const res = await host.submitAgentTurn({
             projectId: st.project.projectId,
             projectSessionId: st.projectSessionId,
-            prompt: `Codex turn ${i + 1}: set turnRate=${codexRates[i]}${withImage}`,
+            prompt: `Codex turn ${i + 1}: set runSpeed=${codexRates[i]}${withImage}`,
             expectedRevision: st.pointers.previewRev!,
             expectedCasVersion: st.pointers.casVersion,
             stageScreenshotDataUrl: screenshotDataUrl,
             maxAiRepairRounds: 2,
           });
           expect(res.committed, res.errorMessage).toBe(true);
-          expect(res.assistantMessage).toContain(`turnRate=${codexRates[i]}`);
+          expect(res.assistantMessage).toContain(`runSpeed=${codexRates[i]}`);
           if (i === codexRates.length - 1) {
             expect(res.generatedImages?.length).toBe(1);
             inlineImgB64 = res.generatedImages![0]!.dataBase64;
@@ -648,13 +648,13 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
           completedSteps.push(`T${16 + i}:codex-edit-rev${res.revision?.revision}`);
         }
 
-        // Turn 21: Adopt inline image from Codex Turn 20 into `hero-boat` slot
+        // Turn 21: Adopt inline image from Codex Turn 20 into `hero-fox` slot
         {
           const st = await host.getProjectState();
           const adopted = await host.adoptInlineGeneratedImage({
             projectId: st.project.projectId,
             projectSessionId: st.projectSessionId,
-            slotId: "hero-boat",
+            slotId: "hero-fox",
             dataBase64: inlineImgB64,
             expectedRevision: st.pointers.previewRev!,
             expectedCasVersion: st.pointers.casVersion,
@@ -663,14 +663,14 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
           completedSteps.push(`T21:adopt-inline-image-rev${adopted.revision?.revision}`);
         }
 
-        // Turn 22: Idempotent standalone `generateAndAdoptAsset` into `hero-boat`
+        // Turn 22: Idempotent standalone `generateAndAdoptAsset` into `hero-fox`
         {
           const st = await host.getProjectState();
           const gen1 = await host.generateAndAdoptAsset({
             projectId: st.project.projectId,
             projectSessionId: st.projectSessionId,
-            slotId: "hero-boat",
-            prompt: "Sunlit turquoise catamaran",
+            slotId: "hero-fox",
+            prompt: "Neon cyber fox runner",
             useCurrentSlotAsReference: false,
             idempotencyKey: "soak-gen-boat-1",
             expectedRevision: st.pointers.previewRev!,
@@ -687,8 +687,8 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
           const gen2 = await host.generateAndAdoptAsset({
             projectId: st.project.projectId,
             projectSessionId: st.projectSessionId,
-            slotId: "hero-boat",
-            prompt: "Sunlit turquoise catamaran",
+            slotId: "hero-fox",
+            prompt: "Neon cyber fox runner",
             useCurrentSlotAsReference: false,
             idempotencyKey: "soak-gen-boat-1",
             expectedRevision: st.pointers.previewRev!,
@@ -752,13 +752,13 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
           activeEngine = "pi";
           const st = await host.getProjectState();
           faux.setResponses([
-            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { boostMultiplier: 2.0 } })]),
-            fauxAssistantMessage([fauxText("Pi resumed after cancel and set boostMultiplier=2.0")]),
+            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { jumpVelocity: 580 } })]),
+            fauxAssistantMessage([fauxText("Pi resumed after cancel and set jumpVelocity=580")]),
           ]);
           const res = await host.submitAgentTurn({
             projectId: st.project.projectId,
             projectSessionId: st.projectSessionId,
-            prompt: "Set boostMultiplier to 2.0",
+            prompt: "Set jumpVelocity to 580",
             expectedRevision: st.pointers.previewRev!,
             expectedCasVersion: st.pointers.casVersion,
             maxAiRepairRounds: 2,
@@ -789,13 +789,13 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
           activeEngine = "pi";
           const st = await host.getProjectState();
           faux.setResponses([
-            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { turnRate: 3.45 } })]),
+            fauxAssistantMessage([fauxToolCall("update_tuning_config", { patch: { runSpeed: 310 } })]),
             fauxAssistantMessage([fauxText("Branched forward from v1")]),
           ]);
           const res = await host.submitAgentTurn({
             projectId: st.project.projectId,
             projectSessionId: st.projectSessionId,
-            prompt: "Branch forward from v1 with turnRate 3.45",
+            prompt: "Branch forward from v1 with runSpeed 310",
             expectedRevision: st.pointers.previewRev!,
             expectedCasVersion: st.pointers.casVersion,
             maxAiRepairRounds: 2,
@@ -828,7 +828,7 @@ describe("@pressmake/evals — Stage 1.5 M2 30-Turn Mixed Soak Test", () => {
           const finalTurn = await host.submitAgentTurn({
             projectId: st.project.projectId,
             projectSessionId: st.projectSessionId,
-            prompt: "Final post-restart polish: set turnRate=3.55",
+            prompt: "Final post-restart polish: set runSpeed=330",
             expectedRevision: st.pointers.previewRev!,
             expectedCasVersion: st.pointers.casVersion,
             maxAiRepairRounds: 2,

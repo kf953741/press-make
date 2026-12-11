@@ -94,7 +94,7 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
 
   it("supports fast rail mode (skips diskBytes, limits covers to top N after recency sort) and full mode (exact diskBytes + all covers) without writing into project dirs", async () => {
     const templateCover = makeSolidPng(320, 180, 40, 140, 220);
-    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), templateCover);
+    await writeFile(path.join(mediaDir, "tpl-pixel-dash.webp"), templateCover);
 
     const projectDirs: string[] = [];
     for (let i = 0; i < 12; i++) {
@@ -103,7 +103,7 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
         projectId: `proj-${i}`,
         name: `Game ${i}`,
         updatedAt: `2026-11-${day}T12:00:00.000Z`,
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         coverBuffer: i % 2 === 0 ? makeSolidPng(32, 32, i * 20, 100, 180) : undefined,
         extraAssetBytes: 4096,
       });

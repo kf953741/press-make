@@ -195,7 +195,7 @@ describe("Agent host-tools <-> StudioHost asset-ops 2-Asset UI Skin Contract Par
         targetDir: hostProjectDir,
         name: "Parity Project",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       await host.ensureV1Bootstrapped({ projectId: created.project.projectId });

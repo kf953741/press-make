@@ -1072,10 +1072,10 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
   it("keeps explicit template adaptation intact and falls through safely on missing bridge or overlong prompt", async () => {
     // 1. Explicit template adaptation skips local planning completely
     const remix = createWelcomeHarness({ aiReady: false });
-    remix.dom.inpWelcomeHeroIdea.value = "改编 voxel-arena 模板，旋转齿轮打开机关盒";
+    remix.dom.inpWelcomeHeroIdea.value = "改编 reedlight-post 模板，旋转齿轮打开机关盒";
     await remix.submitWelcome();
     expect(remix.planCalls).toHaveLength(0);
-    expect(remix.createdRequests[0]!.skeletonId).toBe("voxel-arena");
+    expect(remix.createdRequests[0]!.skeletonId).toBe("reedlight-post");
 
     // 2. Missing planFastFirstPlayable bridge degrades gracefully to normal flow
     const noBridge = createWelcomeHarness({ aiReady: false, omitPlanBridge: true });

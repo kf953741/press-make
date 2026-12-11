@@ -1090,7 +1090,7 @@ it("Round 3 Lane C: kill/reopen receipt polling (0 extra POSTs), repeated clicks
       targetDir: projDir,
       name: "Stage Preserved",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await host.ensureV1Bootstrapped({

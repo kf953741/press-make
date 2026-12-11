@@ -43,7 +43,7 @@ const verificationFixture = `
 export async function verifyDesktopSharedShip(worker: StudioWorkerBridge, targetDir: string): Promise<string> {
   const created = await worker.call<StudioProjectSnapshot>("createProject", {
     targetDir, name: "Desktop shared verification smoke", engineId: "phaser-2d",
-    skeletonId: "sunlit-cove", autoBootstrapV1: false,
+    skeletonId: "pixel-dash", autoBootstrapV1: false,
   });
   const projectId = created.project.projectId;
   const project = { projectId, projectSessionId: created.projectSessionId };

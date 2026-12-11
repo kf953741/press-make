@@ -98,9 +98,9 @@ describe("resolveInstantOriginalPromptStart", () => {
       skeletonId: "blank",
     });
     // Explicit template remix stays intact
-    expect(resolveInstantOriginalPromptStart("改编 sunlit-cove 模板")).toMatchObject({
+    expect(resolveInstantOriginalPromptStart("改编 pixel-dash 模板")).toMatchObject({
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
     });
   });
 });

@@ -93,10 +93,10 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     const explicitCover = makeSolidPng(16, 16, 220, 40, 60);
     const templateCover = makeSolidPng(320, 180, 30, 120, 220);
     await writeFile(path.join(projectDir, ".pressmake", "cover.png"), explicitCover);
-    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), templateCover);
+    await writeFile(path.join(mediaDir, "tpl-pixel-dash.webp"), templateCover);
 
     const url = await resolveProjectCoverDataUrl(projectDir, {
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       templateMediaDirs: [mediaDir],
     });
     expect(url).toBe(`data:image/png;base64,${explicitCover.toString("base64")}`);
@@ -110,10 +110,10 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     const tinyPlaceholder = makeSolidPng(128, 72, 10, 10, 10);
     const highResTemplate = makeSolidPng(360, 202, 24, 150, 195);
     await writeFile(path.join(projectDir, "assets", "title-backdrop.png"), tinyPlaceholder);
-    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), highResTemplate);
+    await writeFile(path.join(mediaDir, "tpl-pixel-dash.webp"), highResTemplate);
 
     const url = await resolveProjectCoverDataUrl(projectDir, {
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       templateMediaDirs: [mediaDir],
       persistThumbnail: true,
     });
@@ -131,10 +131,10 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     const customArt = makeSolidPng(320, 180, 240, 175, 45);
     const templateCover = makeSolidPng(320, 180, 30, 120, 220);
     await writeFile(path.join(projectDir, "assets", "title-backdrop.png"), customArt);
-    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), templateCover);
+    await writeFile(path.join(mediaDir, "tpl-pixel-dash.webp"), templateCover);
 
     const url = await resolveProjectCoverDataUrl(projectDir, {
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       templateMediaDirs: [mediaDir],
       persistThumbnail: true,
     });
@@ -217,15 +217,15 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     await mkdir(projectDir);
     await mkdir(outside);
     await writeFile(path.join(outside, "cover.png"), image);
-    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), image);
+    await writeFile(path.join(mediaDir, "tpl-pixel-dash.webp"), image);
     await symlink(outside, path.join(projectDir, "assets"), directoryLink);
     await symlink(outside, path.join(projectDir, ".pressmake"), directoryLink);
     await symlink(projectDir, linkedProject, directoryLink);
 
     const options = { templateMediaDirs: [mediaDir] };
     expect(await resolveProjectCoverDataUrl(projectDir, options)).toBeNull();
-    expect(await resolveProjectCoverDataUrl(linkedProject, { ...options, skeletonId: "sunlit-cove" })).toBeNull();
-    expect(await resolveProjectCoverDataUrl(projectDir, { ...options, skeletonId: "sunlit-cove" })).toMatch(/^data:image\/png;base64,/);
+    expect(await resolveProjectCoverDataUrl(linkedProject, { ...options, skeletonId: "pixel-dash" })).toBeNull();
+    expect(await resolveProjectCoverDataUrl(projectDir, { ...options, skeletonId: "pixel-dash" })).toMatch(/^data:image\/png;base64,/);
     await expect(writeProjectCoverFile(projectDir, ".jpg", image)).rejects.toThrow(/symlink/i);
     expect(await readdir(outside)).toEqual(["cover.png"]);
     expect(await readFile(path.join(outside, "cover.png"))).toEqual(image);
@@ -237,8 +237,8 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     const template = makeSolidPng(320, 180, 100, 185, 230);
     const capture = makeSolidPng(320, 180, 200, 30, 40);
     await mkdir(metaDir, { recursive: true });
-    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), template);
-    const options = { skeletonId: "sunlit-cove", templateMediaDirs: [mediaDir] };
+    await writeFile(path.join(mediaDir, "tpl-pixel-dash.webp"), template);
+    const options = { skeletonId: "pixel-dash", templateMediaDirs: [mediaDir] };
 
     vi.mocked(linkSync).mockImplementationOnce(() => { throw new Error("simulated publication failure"); });
     expect(await resolveProjectCoverDataUrl(projectDir, options)).toBe(`data:image/png;base64,${template.toString("base64")}`);
@@ -557,7 +557,7 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     // Generic sprite asset and built-in template cover present alongside verified evidence.
     await writeFile(path.join(projectDir, "assets", "hero-boat.png"), makeSolidPng(120, 90, 200, 100, 50));
     const templatePng = makeSolidPng(320, 180, 10, 40, 200);
-    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), templatePng);
+    await writeFile(path.join(mediaDir, "tpl-pixel-dash.webp"), templatePng);
     const expectedTemplateUrl = `data:image/png;base64,${templatePng.toString("base64")}`;
 
     const v1Action = makeSolidPng(64, 36, 30, 180, 220);
@@ -605,7 +605,7 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     const localCache = new RecentProjectsCache();
     // 1. Verified current-revision desktop evidence takes priority over template artwork and generic assets.
     const url = await resolveProjectCoverDataUrl(projectDir, {
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       templateMediaDirs: [mediaDir],
       coverPurpose: "home",
       projectId: "proj-ev-1",
@@ -632,7 +632,7 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     ).toBeNull();
     expect(
       await resolveProjectCoverDataUrl(projectDir, {
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         templateMediaDirs: [mediaDir],
         coverPurpose: "home",
         projectId: "proj-ev-1",
@@ -646,7 +646,7 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     //    without writing .pressmake/cover.png, while blank drafts stay null (never borrowing generic assets).
     expect(
       await resolveProjectCoverDataUrl(projectDir, {
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         templateMediaDirs: [mediaDir],
         coverPurpose: "home",
         projectId: "proj-ev-1",

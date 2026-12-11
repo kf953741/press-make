@@ -81,7 +81,7 @@ describe("@pressmake/studio-host M7 Asset Workshop", () => {
       targetDir: path.join(root, "proj"),
       name: "M7 Workshop Studio",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const scope = { projectId: initial.project.projectId, projectSessionId: initial.projectSessionId };
@@ -219,7 +219,7 @@ describe("@pressmake/studio-host M7 Asset Workshop", () => {
       const outputPath = kind === "image" ? "assets/workshop-output.png" : "assets/audio/workshop-output.wav";
       const output = path.join(snap.workspaceDir, outputPath);
       const execute = async () => kind === "image"
-        ? host.processWorkspaceImage({ ...base, op: "trim", inputPath: "assets/hero-boat.png", outputPath })
+        ? host.processWorkspaceImage({ ...base, op: "trim", inputPath: "assets/hero-fox.png", outputPath })
         : (await host.synthesizeProceduralAudio({ ...base, preset: "coin", adoptIntoProject: true, outputPath })).turnResult;
 
       await writeFile(source, edited);
@@ -274,7 +274,7 @@ describe("@pressmake/studio-host M7 Asset Workshop", () => {
       await writeFile(external, "preserve while sync is pending");
       const next = { ...scope, expectedRevision: 2, expectedCasVersion: current.pointers.casVersion };
       const rejected = { committed: false, errorCode: "MANUAL_EDIT_CONFLICT", errorMessage: expect.stringMatching(/synchronization is pending/) };
-      await expect(host.processWorkspaceImage({ ...next, op: "trim", inputPath: "assets/hero-boat.png" }))
+      await expect(host.processWorkspaceImage({ ...next, op: "trim", inputPath: "assets/hero-fox.png" }))
         .resolves.toMatchObject(rejected);
       const audio = await host.synthesizeProceduralAudio({ ...next, preset: "jump", adoptIntoProject: true });
       expect(audio.turnResult).toMatchObject(rejected);
@@ -298,7 +298,7 @@ describe("@pressmake/studio-host M7 Asset Workshop", () => {
     try {
       const { snap, scope, base } = await setup(host);
       const grid = { op: "grid_split" as const, outputDir: "assets/frames", prefix: "boat", cols: 2, rows: 1 };
-      const split = await host.processWorkspaceImage({ ...base, ...grid, inputPath: "assets/hero-boat.png" });
+      const split = await host.processWorkspaceImage({ ...base, ...grid, inputPath: "assets/hero-fox.png" });
       const framePaths = ["assets/frames/boat_00.png", "assets/frames/boat_01.png"];
       expect(split).toMatchObject({ committed: true, processResult: { frames: framePaths } });
       const slots = await Promise.all(framePaths.map(async (adoptedPath, n) => ({
@@ -326,13 +326,13 @@ describe("@pressmake/studio-host M7 Asset Workshop", () => {
         ...grid, ...target, inputPath: "assets/title-backdrop.png",
       });
       const outputPaths = framePaths.map((rel) => caseInsensitive ? rel.replace(/\.png$/, "").toUpperCase() + ".png" : rel);
-      expect(overwritten).toMatchObject({ committed: true, processResult: { frames: outputPaths, frameWidth: 64, frameHeight: 72 } });
+      expect(overwritten).toMatchObject({ committed: true, processResult: { frames: outputPaths, frameWidth: 320, frameHeight: 360 } });
       const final = await host.getProjectState();
       for (const old of slots) {
         const bytes = await readFile(path.join(final.workspaceDir, old.adoptedPath));
         expect(sha256Hex(bytes)).not.toBe(old.adoptedHash);
         expect(final.assetsManifest?.slots.find((s) => s.slotId === old.slotId)).toMatchObject({
-          adoptedHash: sha256Hex(bytes), adoptedPath: old.adoptedPath, expectedWidth: 64, expectedHeight: 72,
+          adoptedHash: sha256Hex(bytes), adoptedPath: old.adoptedPath, expectedWidth: 320, expectedHeight: 360,
         });
       }
     } finally {
@@ -344,7 +344,7 @@ describe("@pressmake/studio-host M7 Asset Workshop", () => {
     const host = new StudioHost({ playtest: makePassingPlaytest() });
     try {
       const { snap, base, scope } = await setup(host);
-      const image = { ...base, inputPath: "assets/hero-boat.png" };
+      const image = { ...base, inputPath: "assets/hero-fox.png" };
       await expect(host.processWorkspaceImage({ ...image, op: "trim", outputPath: "dist/workshop.png" }))
         .rejects.toThrow(/Ignored path.*tracked source/);
       await expect(host.processWorkspaceImage({ ...image, op: "grid_split", outputDir: "OUT", cols: 2 }))
@@ -363,7 +363,7 @@ describe("@pressmake/studio-host M7 Asset Workshop", () => {
         .rejects.toThrow(/Stale revision/);
       await expect(host.synthesizeProceduralAudio({ ...request, expectedCasVersion: base.expectedCasVersion + 1 }))
         .rejects.toThrow(/Stale CAS version/);
-      for (const slotId of ["missing-slot", "hero-boat"]) {
+      for (const slotId of ["missing-slot", "hero-fox"]) {
         await expect(host.synthesizeProceduralAudio({ ...request, slotId })).resolves.toMatchObject({
           committed: false, errorMessage: expect.stringMatching(/existing audio slot/),
         });

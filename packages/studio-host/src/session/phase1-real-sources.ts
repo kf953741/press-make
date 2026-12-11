@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Phase1FixtureDefinition, Phase1FixtureId } from "./phase1-fixtures.js";
 
@@ -51,248 +51,32 @@ async function writeCoastalKart3DWorkspace(
   fixture: Phase1FixtureDefinition,
   targetDir: string,
 ): Promise<void> {
-  const threeScenePath = path.join(targetDir, "src", "game", "threeScene.ts");
-  let threeSceneSrc = await readFile(threeScenePath, "utf8");
-
-  // Augment ONLY the materialized fixture copy of SkywardThreeScene with live editable Three.js hooks
-  // while leaving packages/engines/three-3d/templates/skyward-drift/ 100% untouched.
-  const hookFields = `  private kartLiveProps: Record<string, string | number | boolean> = {
-    color: "#ef4444",
-    roughness: 0.3,
-    metalness: 0.45,
-    scale: 1,
-    posY: 0.4,
-    boostGlow: true,
-  };
-  private cameraLiveProps: Record<string, number> = {
-    chaseDistance: 5.8,
-    fov: 64,
-    cameraHeight: 3.0,
-    cameraTilt: 0.15,
-    damping: 0.4,
-  };
-  private gateLiveProps: Record<string, string | number> = {
-    color: "#38bdf8",
-    posX: 0,
-    scale: 1,
-  };
-  private selectedObjectId: string | null = null;`;
-
-  threeSceneSrc = threeSceneSrc.replace(
-    "  private selectedObjectId: string | null = null;",
-    hookFields,
-  );
-
-  threeSceneSrc = threeSceneSrc.replace(
-    "    this.gliderGroup.position.set(p.x, p.y, p.z);",
-    `    const kartY = typeof this.kartLiveProps.posY === "number" ? this.kartLiveProps.posY : 0.4;
-    const kartScale = typeof this.kartLiveProps.scale === "number" ? this.kartLiveProps.scale : 1;
-    this.gliderGroup.position.set(p.x, p.y + (kartY - 0.4), p.z);
-    this.gliderGroup.scale.setScalar(kartScale);`,
-  );
-
-  threeSceneSrc = threeSceneSrc.replace(
-    "    this.camera.position.set(p.x * 0.72, p.y + 4.4, p.z + 11.5);",
-    `    const chaseDist = this.cameraLiveProps.chaseDistance;
-    const camHeight = this.cameraLiveProps.cameraHeight;
-    if (Math.abs(this.camera.fov - this.cameraLiveProps.fov) > 0.01) {
-      this.camera.fov = this.cameraLiveProps.fov;
-      this.camera.updateProjectionMatrix();
-    }
-    this.camera.position.set(p.x * 0.72, p.y + camHeight + 1.4, p.z + chaseDist + 5.7);`,
-  );
-
-  const liveMethods = `
-  applyLiveEditablePatch(
-    entityId: string,
-    patch: Record<string, string | number | boolean | null>,
-  ): Record<string, string | number | boolean> {
-    if (entityId === "hero-kart") {
-      for (const [k, v] of Object.entries(patch)) {
-        if (v !== null) this.kartLiveProps[k] = v;
-      }
-      if (typeof patch.scale === "number") {
-        this.gliderGroup.scale.setScalar(patch.scale);
-      }
-      this.gliderGroup.traverse((node) => {
-        const mesh = node as THREE.Mesh;
-        if (!mesh.isMesh || !mesh.material) return;
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        for (const mat of mats) {
-          const std = mat as THREE.MeshStandardMaterial;
-          if (typeof patch.color === "string" && std.color) {
-            std.color.set(patch.color);
-            std.needsUpdate = true;
-          }
-          if (typeof patch.roughness === "number" && typeof std.roughness === "number") {
-            std.roughness = patch.roughness;
-            std.needsUpdate = true;
-          }
-          if (typeof patch.metalness === "number" && typeof std.metalness === "number") {
-            std.metalness = patch.metalness;
-            std.needsUpdate = true;
-          }
-          if (typeof patch.boostGlow === "boolean" && std.emissive) {
-            std.emissive.set(patch.boostGlow ? "#f97316" : "#000000");
-            std.needsUpdate = true;
-          }
-        }
-      });
-      this.renderFrame();
-      return { ...this.kartLiveProps };
-    }
-    if (entityId === "main-camera") {
-      for (const [k, v] of Object.entries(patch)) {
-        if (typeof v === "number") this.cameraLiveProps[k] = v;
-      }
-      if (typeof patch.fov === "number") {
-        this.camera.fov = patch.fov;
-        this.camera.updateProjectionMatrix();
-      }
-      this.renderFrame();
-      return { ...this.cameraLiveProps };
-    }
-    if (entityId === "checkpoint-gate") {
-      for (const [k, v] of Object.entries(patch)) {
-        if (typeof v === "string" || typeof v === "number") this.gateLiveProps[k] = v;
-      }
-      const firstRing = this.ringMeshes.values().next().value as THREE.Mesh | undefined;
-      if (firstRing) {
-        if (typeof patch.posX === "number") firstRing.position.x = patch.posX;
-        if (typeof patch.scale === "number") firstRing.scale.setScalar(patch.scale);
-        const std = firstRing.material as THREE.MeshStandardMaterial | undefined;
-        if (typeof patch.color === "string" && std?.color) {
-          std.color.set(patch.color);
-          std.needsUpdate = true;
-        }
-      }
-      this.renderFrame();
-      return { ...this.gateLiveProps };
-    }
-    return {};
-  }
-
-  getLiveEditableState(): {
-    kart: Record<string, string | number | boolean>;
-    camera: Record<string, number>;
-    gate: Record<string, string | number>;
-    actualThree: {
-      cameraFov: number;
-      kartScale: number;
-      kartColorHex: string | null;
-      kartRoughness: number | null;
-      kartMetalness: number | null;
-      gateScale: number | null;
-      gatePosX: number | null;
-    };
-  } {
-    let kartColorHex: string | null = null;
-    let kartRoughness: number | null = null;
-    let kartMetalness: number | null = null;
-    this.gliderGroup.traverse((node) => {
-      if (kartColorHex) return;
-      const mesh = node as THREE.Mesh;
-      if (!mesh.isMesh || !mesh.material) return;
-      const std = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as THREE.MeshStandardMaterial;
-      if (std?.color) kartColorHex = \`#\${std.color.getHexString()}\`;
-      if (typeof std?.roughness === "number") kartRoughness = Number(std.roughness.toFixed(4));
-      if (typeof std?.metalness === "number") kartMetalness = Number(std.metalness.toFixed(4));
-    });
-    const firstRing = this.ringMeshes.values().next().value as THREE.Mesh | undefined;
-    return {
-      kart: { ...this.kartLiveProps },
-      camera: { ...this.cameraLiveProps },
-      gate: { ...this.gateLiveProps },
-      actualThree: {
-        cameraFov: this.camera.fov,
-        kartScale: Number(this.gliderGroup.scale.x.toFixed(4)),
-        kartColorHex,
-        kartRoughness,
-        kartMetalness,
-        gateScale: firstRing ? Number(firstRing.scale.x.toFixed(4)) : null,
-        gatePosX: firstRing ? Number(firstRing.position.x.toFixed(4)) : null,
-      },
-    };
-  }
-}
-`;
-
-  const lastBraceIdx = threeSceneSrc.lastIndexOf("}");
-  threeSceneSrc = `${threeSceneSrc.slice(0, lastBraceIdx)}${liveMethods}`;
-  await writeFile(threeScenePath, threeSceneSrc, "utf8");
-
-  const mainTs = `import {
+  const mainTs = `import * as THREE from "three";
+import {
   createStageDirectEditBridge,
   type StageDirectEditObject,
+  type StageEditablePropSpec,
   type StageEditablePropValue,
   type StageTuningParamSpec,
 } from "@pressmake/game-sdk";
+import {
+  createOriginalThreeGame,
+  type RuntimeEditablePropSpec,
+  type RuntimeEditablePropValue,
+} from "@pressmake/three-runtime";
 import configFile from "./config.json";
 import editableDocFile from "./editable-document.json";
-import { SkywardAudio } from "./game/audio.js";
-import { SkywardDriftSim, type SimEvent, type SimInput, type SkywardTuningValues } from "./game/sim.js";
-import { SkywardThreeScene } from "./game/threeScene.js";
 
 ${TRUSTED_ORIGINS_SNIPPET}
 
-const tuningValues: Record<string, number | boolean> = { ...(configFile.values as Record<string, number | boolean>) };
-const toSimTuning = (vals: Record<string, number | boolean>): SkywardTuningValues => ({
-  turnRate: Number(vals.turnRate ?? 3.25) * 4.5,
-  glideSpeed: Number(vals.topSpeed ?? 38) * 0.72,
-  boostMultiplier: Number(vals.boostMultiplier ?? 1.65),
-  cameraTilt: 0.15,
-  reducedMotion: Boolean(vals.reducedMotion),
-});
-
-const params = new URLSearchParams(window.location.search);
-const rawSeed = params.get("seed");
-const parsedSeed = rawSeed !== null && /^-?\\d+$/.test(rawSeed.trim()) ? Number.parseInt(rawSeed.trim(), 10) : 42;
-const initialSeed = Number.isSafeInteger(parsedSeed) ? parsedSeed : 42;
-
-const sim = new SkywardDriftSim(toSimTuning(tuningValues), initialSeed);
-// Coastal Kart 3D runs as a continuous circuit lap during live stage editing so slow CI hosts
-// never auto-pause into an upgrade modal or finish screen while mid-run edits are being applied.
-const CIRCUIT_LAP_LENGTH = 110;
-const baseStep = sim.step.bind(sim);
-sim.step = (stepInput: SimInput): SimEvent[] => {
-  if (sim.state.phase === "playing" && sim.state.player.z <= -CIRCUIT_LAP_LENGTH) {
-    sim.state.player.z += CIRCUIT_LAP_LENGTH;
-  }
-  const evs = baseStep(stepInput);
-  if (sim.state.phase === "playing" && sim.state.player.z <= -CIRCUIT_LAP_LENGTH) {
-    sim.state.player.z += CIRCUIT_LAP_LENGTH;
-  }
-  return evs;
+type CoastalKartTuning = {
+  topSpeed: number;
+  turnRate: number;
+  driftGrip: number;
+  boostMultiplier: number;
+  chaseDistance: number;
+  reducedMotion: boolean;
 };
-const audio = new SkywardAudio();
-const input: SimInput = { left: false, right: false, boost: false };
-let restartCount = 0;
-
-const shellEl = document.getElementById("game-shell")!;
-const menuEl = document.getElementById("overlay-menu")!;
-const hudEl = document.getElementById("hud")!;
-const upgradeEl = document.getElementById("overlay-upgrade")!;
-const endEl = document.getElementById("overlay-end")!;
-
-function syncUI(): void {
-  const s = sim.state;
-  shellEl.setAttribute("data-phase", s.phase);
-  menuEl.hidden = s.phase !== "menu";
-  hudEl.hidden = s.phase === "menu";
-  upgradeEl.hidden = s.phase !== "upgrade";
-  endEl.hidden = s.phase !== "cleared" && s.phase !== "failed";
-}
-
-function handleEvents(_events: SimEvent[]): void {
-  syncUI();
-}
-
-const threeScene = new SkywardThreeScene(
-  document.getElementById("three-root")!,
-  sim,
-  () => input,
-  handleEvents,
-);
 
 const declaredEntities = (editableDocFile.entities ?? []) as unknown as Array<{
   entityId: string;
@@ -302,156 +86,250 @@ const declaredEntities = (editableDocFile.entities ?? []) as unknown as Array<{
   tuningKeys?: string[];
   assetSlotId?: string | null;
   aliases?: string[];
-  editableProps?: StageDirectEditObject["editableProps"];
-  props?: Record<string, StageEditablePropValue>;
+  editableProps?: RuntimeEditablePropSpec[];
+  props?: Record<string, RuntimeEditablePropValue>;
 }>;
+const kartDecl = declaredEntities.find((e) => e.entityId === "hero-kart")!;
+const camDecl = declaredEntities.find((e) => e.entityId === "main-camera")!;
+const gateDecl = declaredEntities.find((e) => e.entityId === "checkpoint-gate")!;
 
-const entityPropsById = new Map<string, Record<string, StageEditablePropValue>>(
-  declaredEntities.map((e) => [e.entityId, { ...(e.props ?? {}) }]),
-);
+const kartState: Record<string, RuntimeEditablePropValue> = { ...(kartDecl?.props ?? {}) };
+const camState: Record<string, RuntimeEditablePropValue> = { ...(camDecl?.props ?? {}) };
+const gateState: Record<string, RuntimeEditablePropValue> = { ...(gateDecl?.props ?? {}) };
 
-const applyEntityLive = (
-  objectId: string,
-  patch: Record<string, StageEditablePropValue>,
-): Record<string, StageEditablePropValue> => {
-  const prev = entityPropsById.get(objectId) ?? {};
-  const next = { ...prev, ...patch };
-  entityPropsById.set(objectId, next);
-  threeScene.applyLiveEditablePatch(objectId, patch);
-  if (objectId === "main-camera" && typeof patch.chaseDistance === "number") {
-    tuningValues.chaseDistance = patch.chaseDistance;
+let kartGroup!: THREE.Group;
+let kartBodyMat!: THREE.MeshStandardMaterial;
+let gateMesh!: THREE.Mesh;
+let gateMat!: THREE.MeshStandardMaterial;
+let restartCount = 0;
+let kartZ = 0;
+
+function positionChaseCamera(camera: THREE.PerspectiveCamera): void {
+  const chaseDist = Number(camState.chaseDistance ?? 5.8);
+  const camHeight = Number(camState.cameraHeight ?? 3.0);
+  const fov = Number(camState.fov ?? 64);
+  if (Math.abs(camera.fov - fov) > 0.01) {
+    camera.fov = fov;
+    camera.updateProjectionMatrix();
   }
-  return next;
-};
+  camera.position.set(0, camHeight + 1.4, kartZ + chaseDist + 5.7);
+  camera.lookAt(0, Number(kartState.posY ?? 0.4) + 0.5, kartZ - 6);
+  camera.updateMatrixWorld(true);
+}
 
-const getBridgeObjects = (): StageDirectEditObject[] => {
-  const projected = threeScene.projectObjects();
-  const gliderProj = projected.find((p) => p.objectId === "hero-glider");
-  const ringProj = projected.find((p) => p.kind === "collectible");
-  return declaredEntities.map((ent) => {
-    const live = entityPropsById.get(ent.entityId) ?? {};
-    const bounds =
-      ent.entityId === "hero-kart"
-        ? gliderProj?.screenBounds ?? { x: 0.42, y: 0.56, w: 0.16, h: 0.18 }
-        : ent.entityId === "checkpoint-gate"
-          ? ringProj?.screenBounds ?? { x: 0.42, y: 0.28, w: 0.16, h: 0.16 }
-          : undefined;
+const game = createOriginalThreeGame<CoastalKartTuning>({
+  container: document.getElementById("three-root"),
+  title: "Coastal Kart 3D",
+  subtitle: "海岸竞速直操测试场景",
+  defaultSceneId: "sky-archipelago",
+  config: configFile as unknown as {
+    schemaVersion: 1;
+    specs: Array<{ key: string; type: "number" | "boolean"; min?: number; max?: number; step?: number }>;
+    values: CoastalKartTuning;
+  },
+  cameraEntityId: "main-camera",
+  cameraLabel: camDecl?.label ?? "追尾镜头",
+  cameraTuningKeys: camDecl?.tuningKeys ?? ["chaseDistance", "reducedMotion"],
+  cameraEditableProps: camDecl?.editableProps ?? [],
+  onInit(ctx) {
+    ctx.scene.background = new THREE.Color("#1d4e89");
+    ctx.scene.add(new THREE.AmbientLight("#ffffff", 0.9));
+    const sun = new THREE.DirectionalLight("#fff6df", 1.2);
+    sun.position.set(8, 16, 10);
+    ctx.scene.add(sun);
+
+    const track = new THREE.Mesh(
+      new THREE.PlaneGeometry(18, 220),
+      new THREE.MeshStandardMaterial({ color: "#334155", roughness: 0.8 }),
+    );
+    track.rotation.x = -Math.PI / 2;
+    ctx.scene.add(track);
+
+    kartGroup = new THREE.Group();
+    kartBodyMat = new THREE.MeshStandardMaterial({
+      color: String(kartState.color ?? "#ef4444"),
+      roughness: Number(kartState.roughness ?? 0.3),
+      metalness: Number(kartState.metalness ?? 0.45),
+      emissive: Boolean(kartState.boostGlow ?? true) ? "#f97316" : "#000000",
+    });
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.65, 2.4), kartBodyMat);
+    kartGroup.add(hull);
+    kartGroup.position.set(0, Number(kartState.posY ?? 0.4), 0);
+    kartGroup.scale.setScalar(Number(kartState.scale ?? 1));
+    ctx.scene.add(kartGroup);
+    ctx.setFocalObject(kartGroup);
+
+    gateMat = new THREE.MeshStandardMaterial({
+      color: String(gateState.color ?? "#38bdf8"),
+      roughness: 0.35,
+      metalness: 0.2,
+    });
+    gateMesh = new THREE.Mesh(new THREE.TorusGeometry(2.6, 0.25, 12, 24), gateMat);
+    gateMesh.position.set(Number(gateState.posX ?? 0), 2.8, -18);
+    gateMesh.scale.setScalar(Number(gateState.scale ?? 1));
+    ctx.scene.add(gateMesh);
+
+    positionChaseCamera(ctx.camera);
+  },
+  onReset(ctx) {
+    if (ctx.tick > 0) restartCount += 1;
+    kartZ = 0;
+    kartGroup.position.set(0, Number(kartState.posY ?? 0.4), 0);
+    positionChaseCamera(ctx.camera);
+  },
+  onFixedStep(ctx, dt) {
+    const speed = Number(ctx.getTuning().topSpeed ?? 38) * 0.2;
+    kartZ -= speed * dt;
+    if (kartZ <= -110) kartZ += 110;
+    kartGroup.position.set(0, Number(kartState.posY ?? 0.4), kartZ);
+    kartGroup.scale.setScalar(Number(kartState.scale ?? 1));
+    positionChaseCamera(ctx.camera);
+  },
+  onObjectPatch(entityId, patch, ctx) {
+    if (entityId === "hero-kart") {
+      Object.assign(kartState, patch);
+      if (typeof patch.scale === "number") kartGroup.scale.setScalar(patch.scale);
+      if (typeof patch.posY === "number") kartGroup.position.y = patch.posY;
+      if (typeof patch.color === "string") {
+        kartBodyMat.color.set(patch.color);
+        kartBodyMat.needsUpdate = true;
+      }
+      if (typeof patch.roughness === "number") {
+        kartBodyMat.roughness = patch.roughness;
+        kartBodyMat.needsUpdate = true;
+      }
+      if (typeof patch.metalness === "number") {
+        kartBodyMat.metalness = patch.metalness;
+        kartBodyMat.needsUpdate = true;
+      }
+      if (typeof patch.boostGlow === "boolean") {
+        kartBodyMat.emissive.set(patch.boostGlow ? "#f97316" : "#000000");
+        kartBodyMat.needsUpdate = true;
+      }
+      return { ...kartState };
+    }
+    if (entityId === "main-camera") {
+      Object.assign(camState, patch);
+      positionChaseCamera(ctx.camera);
+      return { ...camState };
+    }
+    if (entityId === "checkpoint-gate") {
+      Object.assign(gateState, patch);
+      if (typeof patch.posX === "number") gateMesh.position.x = patch.posX;
+      if (typeof patch.scale === "number") gateMesh.scale.setScalar(patch.scale);
+      if (typeof patch.color === "string") {
+        gateMat.color.set(patch.color);
+        gateMat.needsUpdate = true;
+      }
+      return { ...gateState };
+    }
+    return undefined;
+  },
+  getState(ctx) {
     return {
-      objectId: ent.entityId,
-      sceneId: ent.sceneId ?? "sky-archipelago",
-      label: ent.label,
-      kind: ent.kind,
-      ...(bounds ? { screenBounds: bounds } : {}),
-      ...(ent.tuningKeys ? { tuningKeys: ent.tuningKeys } : {}),
-      ...(ent.assetSlotId ? { assetSlotId: ent.assetSlotId } : {}),
-      ...(ent.editableProps ? { editableProps: ent.editableProps } : {}),
-      ...(ent.aliases ? { aliases: ent.aliases } : {}),
-      props: { ...live },
-      pickable: ent.kind !== "camera",
+      metrics: {
+        score: Math.round(Math.abs(kartZ)),
+        speed: ctx.getTuning().topSpeed,
+        restartCount,
+      },
+      objects: [
+        {
+          objectId: "hero-kart",
+          kind: "vehicle",
+          label: kartDecl?.label ?? "主角卡丁车",
+          object3d: kartGroup,
+          tuningKeys: kartDecl?.tuningKeys ?? ["topSpeed", "turnRate", "driftGrip", "boostMultiplier"],
+          ...(kartDecl?.assetSlotId ? { assetSlotId: kartDecl.assetSlotId } : {}),
+          editableProps: kartDecl?.editableProps ?? [],
+          props: { ...kartState },
+          aliases: kartDecl?.aliases ?? [],
+        },
+        {
+          objectId: "checkpoint-gate",
+          kind: "prop",
+          label: gateDecl?.label ?? "海湾拱门",
+          object3d: gateMesh,
+          ...(gateDecl?.assetSlotId ? { assetSlotId: gateDecl.assetSlotId } : {}),
+          editableProps: gateDecl?.editableProps ?? [],
+          props: { ...gateState },
+          aliases: gateDecl?.aliases ?? [],
+        },
+      ],
     };
-  });
-};
+  },
+});
 
 const stageBridge = createStageDirectEditBridge({
-  getObjects: getBridgeObjects,
+  getObjects: () =>
+    game.getProjectionObjects().map((obj) => ({
+      ...obj,
+      ...(obj.editableProps ? { editableProps: obj.editableProps as StageEditablePropSpec[] } : {}),
+      ...(obj.props ? { props: obj.props as Record<string, StageEditablePropValue> } : {}),
+    })) as StageDirectEditObject[],
   tuningSpecs: configFile.specs as unknown as StageTuningParamSpec[],
-  getTuning: () => ({ ...tuningValues }),
+  getTuning: () => ({ ...game.getTuning() }),
   trustedOrigins: resolveTrustedBridgeOrigins(),
+  applyInitialEditableDocument: false,
   onLiveTuningPatch: (patch) => {
-    Object.assign(tuningValues, patch);
-    sim.applyTuningPatch(toSimTuning(tuningValues));
+    const next = game.setTuning(patch);
     if (typeof patch.chaseDistance === "number") {
-      applyEntityLive("main-camera", { chaseDistance: patch.chaseDistance });
+      camState.chaseDistance = patch.chaseDistance;
+      positionChaseCamera(game.camera);
     }
-    return { ...tuningValues };
+    return { ...next };
   },
   onLiveObjectPatch: (objectId, patch, meta) => {
-    const next = applyEntityLive(objectId, patch);
-    return { ok: true, props: next, applyPolicy: meta.applyPolicy };
+    const ack = game.applyObjectPatch(objectId, patch, {
+      ...(meta.documentRevision !== undefined ? { documentRevision: meta.documentRevision } : {}),
+      ...(meta.operationId ? { operationId: meta.operationId } : {}),
+      applyPolicy: meta.applyPolicy,
+    });
+    if (objectId === "main-camera" && typeof patch.chaseDistance === "number") {
+      game.setTuning({ chaseDistance: patch.chaseDistance });
+    }
+    return {
+      ok: ack.ok,
+      props: ack.props as Record<string, StageEditablePropValue>,
+      appliedRevision: ack.appliedRevision,
+      applyPolicy: ack.applyPolicy,
+      ...(ack.error ? { error: ack.error } : {}),
+    };
   },
-  onSelectObject: (id) => threeScene.setSelectedObjectId(id === "hero-kart" ? "hero-glider" : id),
   onRestart: (seed, autoPlay) => {
     restartCount += 1;
-    handleEvents(sim.restart(seed, autoPlay ?? true));
+    game.restart(seed, autoPlay ?? true);
   },
-  getStateSummary: () => ({
-    sceneId: sim.state.sceneId,
-    seed: sim.state.seed,
-    phase: sim.state.phase,
-    tick: sim.state.tick,
-    score: sim.state.score,
-    viewport: { cssWidth: window.innerWidth, cssHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 },
-  }),
-  isReady: () => threeScene.isSceneReady(),
+  getStateSummary: () => game.getStateSummary(),
+  isReady: () => game.isReady(),
 });
 stageBridge.mountPreviewBridge();
 
-// Start button and keyboard controls
-document.getElementById("btn-start")?.addEventListener("click", () => {
-  audio.unlock();
-  handleEvents(sim.start());
-});
-window.addEventListener("keydown", (e) => {
-  if (e.code === "ArrowLeft" || e.code === "KeyA") input.left = true;
-  if (e.code === "ArrowRight" || e.code === "KeyD") input.right = true;
-  if (e.code === "Space") input.boost = true;
-});
-window.addEventListener("keyup", (e) => {
-  if (e.code === "ArrowLeft" || e.code === "KeyA") input.left = false;
-  if (e.code === "ArrowRight" || e.code === "KeyD") input.right = false;
-  if (e.code === "Space") input.boost = false;
-});
-
-syncUI();
-
-(window as unknown as Record<string, unknown>).__PRESSMAKE__ = {
-  schemaVersion: 1,
-  isReady: () => threeScene.isSceneReady(),
-  start: () => handleEvents(sim.start()),
-  restart: (seed?: number) => {
-    restartCount += 1;
-    handleEvents(sim.restart(seed, true));
-  },
-  reset: (seed?: number) => {
-    restartCount += 1;
-    handleEvents(sim.restart(seed, false));
-  },
-  step: (ticks = 1) => {
-    const count = Math.max(0, Math.floor(ticks));
-    for (let i = 0; i < count; i++) handleEvents(sim.step(input));
-  },
-  getSnapshot: () => ({
-    schemaVersion: 1,
-    phase: sim.state.phase,
-    sceneId: sim.state.sceneId,
-    tick: sim.state.tick,
-    seed: sim.state.seed,
-    metrics: { score: sim.state.score, speed: sim.state.player.speed, restartCount },
-    recentEvents: sim.state.recentEvents,
-    objects: getBridgeObjects().map((o) => ({
-      sceneId: o.sceneId ?? "sky-archipelago",
-      objectId: o.objectId,
-      kind: o.kind,
-      label: o.label,
-      ...(o.screenBounds ? { screenBounds: o.screenBounds } : {}),
-    })),
-  }),
-  setTuning: (p: Record<string, unknown>) => stageBridge.applyTuningPatch(p).tuning,
-  applyObjectPatch: (id: string, p: Record<string, unknown>, meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" }) =>
-    stageBridge.applyObjectPatch(id, p, meta).ack,
-  getAppliedRevision: () => stageBridge.getAppliedRevision(),
-  runSelfTests: () => ({ ok: true, passed: true, results: [{ name: "coastal_kart_ready", passed: threeScene.isSceneReady() }] }),
-};
-
 (window as unknown as Record<string, unknown>).__PHASE1_INSPECT__ = () => ({
   fixtureId: ${JSON.stringify(fixture.id)},
-  phase: sim.state.phase,
-  tick: sim.state.tick,
+  phase: game.phase,
+  tick: game.tick,
   restartCount,
   appliedRevision: stageBridge.getAppliedRevision(),
-  tuning: { ...tuningValues },
-  entities: Object.fromEntries([...entityPropsById.entries()].map(([k, v]) => [k, { ...v }])),
-  runtime: threeScene.getLiveEditableState(),
+  tuning: { ...game.getTuning() },
+  entities: {
+    "hero-kart": { ...kartState },
+    "main-camera": { ...camState },
+    "checkpoint-gate": { ...gateState },
+  },
+  runtime: {
+    kart: { ...kartState },
+    camera: { ...camState },
+    gate: { ...gateState },
+    actualThree: {
+      cameraFov: game.camera.fov,
+      kartScale: Number(kartGroup.scale.x.toFixed(4)),
+      kartColorHex: \`#\${kartBodyMat.color.getHexString()}\`,
+      kartRoughness: Number(kartBodyMat.roughness.toFixed(4)),
+      kartMetalness: Number(kartBodyMat.metalness.toFixed(4)),
+      gateScale: Number(gateMesh.scale.x.toFixed(4)),
+      gatePosX: Number(gateMesh.position.x.toFixed(4)),
+    },
+  },
 });
 `;
 
@@ -915,14 +793,14 @@ class ClockworkPuzzleScene extends Phaser.Scene {
 }
 
 const rootEl = document.getElementById("phaser-root")!;
-const menuEl = document.getElementById("overlay-menu")!;
-const hudEl = document.getElementById("hud")!;
-const shellEl = document.getElementById("game-shell")!;
+const menuEl = document.getElementById("overlay-menu");
+const hudEl = document.getElementById("hud");
+const shellEl = document.getElementById("game-shell");
 
 function syncDom(): void {
-  shellEl.setAttribute("data-phase", phase);
-  menuEl.hidden = phase !== "menu";
-  hudEl.hidden = phase === "menu";
+  shellEl?.setAttribute("data-phase", phase);
+  if (menuEl) menuEl.hidden = phase !== "menu";
+  if (hudEl) hudEl.hidden = phase === "menu";
 }
 
 function getBridgeObjects(): StageDirectEditObject[] {

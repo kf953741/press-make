@@ -19,9 +19,6 @@ const softwareWebgl = process.env.CI === "true";
 const CURATED_THREE_TEMPLATES = [
   "toy-warehouse-night-race",
   "reedlight-post",
-  "sand-kite-rescue",
-  "skyward-drift",
-  "voxel-arena",
 ] as const;
 
 let browser: Browser;

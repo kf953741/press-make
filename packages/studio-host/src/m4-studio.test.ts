@@ -192,10 +192,10 @@ describe("M4 — Code Explorer/Manual Edit Gate, Project Duplication, Clean Sour
 
       // M4.1: readWorkspaceFile blocks .pressmake and binary PNGs, returns UTF-8 + sha256 for config.json
       await expect(host.readWorkspaceFile({ ...base, relPath: ".pressmake/project.json" })).rejects.toThrow();
-      await expect(host.readWorkspaceFile({ ...base, relPath: "assets/hero-boat.png" })).rejects.toThrow(/binary/i);
+      await expect(host.readWorkspaceFile({ ...base, relPath: "assets/hero-fox.png" })).rejects.toThrow(/binary/i);
       const cfgFile = await host.readWorkspaceFile({ ...base, relPath: "src/config.json" });
       const parsedCfg = JSON.parse(cfgFile.content);
-      parsedCfg.values.turnRate = 3.8;
+      parsedCfg.values.runSpeed = 320;
 
       // M4.1: valid manual edit commits v2 cleanly through Playtest gate
       const snap1 = await host.getProjectState();
@@ -251,7 +251,7 @@ describe("M4 — Code Explorer/Manual Edit Gate, Project Duplication, Clean Sour
       const extracted = extractZipEntries(await readFile(srcZipPath));
       expect(extracted.has("src/config.json")).toBe(true);
       expect([...extracted.keys()].some((k) => k.startsWith(".pressmake"))).toBe(false);
-      expect(JSON.parse(extracted.get("src/config.json")!.toString("utf8")).values.turnRate).toBe(3.8);
+      expect(JSON.parse(extracted.get("src/config.json")!.toString("utf8")).values.runSpeed).toBe(320);
 
       // M4.2: Duplicate project from verified v2 snapshot -> brand-new projectId, independent CAS/ledger, preserves v2 edits!
       await expect(
@@ -271,7 +271,7 @@ describe("M4 — Code Explorer/Manual Edit Gate, Project Duplication, Clean Sour
       expect(dup.project.name).toBe("Harbor Remix");
       expect(dup.sourceRev).toBe(zipInfo.sourceRev);
       const clonedCfg = JSON.parse(await readFile(path.join(cloneDir, "src", "config.json"), "utf8"));
-      expect(clonedCfg.values.turnRate).toBe(3.8);
+      expect(clonedCfg.values.runSpeed).toBe(320);
 
       // M4.3: Audio & GLB workspace media previewer
       await mkdir(path.join(projectDir, "assets", "sfx"), { recursive: true });
@@ -529,7 +529,7 @@ describe("M4 — Code Explorer/Manual Edit Gate, Project Duplication, Clean Sour
     expect(await readdir(meta)).toEqual(["project.json"]);
     await writeFile(path.join(meta, "project.json"), JSON.stringify({
       projectId: "source", engineId: "phaser-2d", name: "Source", createdAt: new Date().toISOString(),
-      servingProfile: "standard-static", skeletonId: "sunlit-cove",
+      servingProfile: "standard-static", skeletonId: "pixel-dash",
     }));
     await mkdir(path.join(meta, "cas"));
     await expect(host.duplicateProject(req)).rejects.toThrow(/ledger.sqlite/);
