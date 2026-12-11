@@ -2074,7 +2074,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(await blankCard.locator("svg").count()).toBe(0);
     expect(await blankCard.locator(".welcome-recent-name").textContent()).toBe("深夜修表铺");
 
-    // 2. Plan A Home featured 4-card 16:9 gallery includes real Harbor Post cover & zero blank card or corner badges
+    // 2. Plan A Home featured 4-card 16:9 gallery includes real Reedlight Post cover first, excludes Harbor Post, & zero blank card or corner badges
     const welcomeInputInsetLeft = await p.locator("#inp-welcome-hero-idea").evaluate((el) => {
       const form = el.closest("#welcome-hero-form")!;
       return (el.getBoundingClientRect().left - form.getBoundingClientRect().left) + parseFloat(getComputedStyle(el).paddingLeft);
@@ -2083,8 +2083,9 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(await p.locator("#welcome-quick-templates .welcome-quick-card").count()).toBe(4);
     expect(await p.locator("#welcome-quick-templates .welcome-remix-badge").count()).toBe(0);
     expect(await p.locator("#welcome-quick-templates .pm-arcade-blank-card").count()).toBe(0);
-    expect(await p.locator('[data-quick-skeleton="harbor-post-pilot"] img.pm-arcade-cover-img').getAttribute("src"))
-      .toContain("tpl-harbor-post-pilot.webp");
+    expect(await p.locator('[data-quick-skeleton="harbor-post-pilot"]').count()).toBe(0);
+    expect(await p.locator('[data-quick-skeleton="reedlight-post"] img.pm-arcade-cover-img').getAttribute("src"))
+      .toContain("tpl-reedlight-post.webp");
 
     const noHorizontalOverflow = (node: Element) => node.scrollWidth <= node.clientWidth + 1;
     await p.setViewportSize({ width: 960, height: 620 });

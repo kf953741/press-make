@@ -1,7 +1,6 @@
 import {
   CANONICAL_TEMPLATE_CATALOG,
   LOCAL_HARBOR_POST_SKELETON_ID,
-  LOCAL_PLAYABLE_PILOTS,
   type CanonicalTemplateSpec,
 } from "@pressmake/protocol";
 import type { WorkbenchLocale } from "./i18n.js";
@@ -51,40 +50,11 @@ export interface RenderWelcomeRemixCallbacks {
   onRemix: (card: WelcomeRemixCardSpec) => void;
 }
 
-const HARBOR_PILOT_SPEC = LOCAL_PLAYABLE_PILOTS[LOCAL_HARBOR_POST_SKELETON_ID];
-
-export const HARBOR_POST_PILOT_TEMPLATE: StudioTemplateCatalogItem & {
-  readonly initialPromptZh: string;
-  readonly initialPromptEn: string;
-} = Object.freeze({
-  skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
-  engineId: "three-3d" as const,
-  name: HARBOR_PILOT_SPEC.defaultTitleEn,
-  nameZh: HARBOR_PILOT_SPEC.defaultTitleZh,
-  genre: "轻艇航行 · 浮标投递",
-  aspect: "16:9" as const,
-  tagline: "开小艇穿梭浮标、把信送到港湾码头，离线零配置即玩",
-  defaultSceneId: HARBOR_PILOT_SPEC.defaultSceneId,
-  coverImage: KNOWN_TEMPLATE_COVER_IMAGES[LOCAL_HARBOR_POST_SKELETON_ID]!,
-  palette: ["#1E4E6E", "#2E86AB", "#F59E0B"] as const,
-  highlights: ["3D 轻艇航行", "浮标投递", "离线即玩"] as const,
-  starterPromptRecipes: [
-    "把小艇改成红白帆船配色，加入海鸥与更明媚的晨光海湾",
-  ] as const,
-  initialPromptZh: HARBOR_PILOT_SPEC.welcomeExampleZh,
-  initialPromptEn: HARBOR_PILOT_SPEC.welcomeExampleEn,
-});
-
-export function getHarborPilotInitialPrompt(locale: WorkbenchLocale = "zh-CN"): string {
-  return locale === "en-US" ? HARBOR_POST_PILOT_TEMPLATE.initialPromptEn : HARBOR_POST_PILOT_TEMPLATE.initialPromptZh;
-}
-
 const FEATURED_SKELETON_ORDER: readonly string[] = [
-  LOCAL_HARBOR_POST_SKELETON_ID,
+  "reedlight-post",
   "unbound-nightline",
   "toy-warehouse-night-race",
   "alpine-drift",
-  "reedlight-post",
   "neon-survivor",
   "sunlit-cove",
   "voxel-arena",
@@ -138,17 +108,19 @@ function collectBaseTemplates(catalog?: readonly StudioEngineCatalogItem[]): Stu
 }
 
 /**
- * Deduplicated selectable template catalog including the offline Harbor Post 3D pilot card.
- * Excludes blank starters; includes Godot templates only when `godotEnabled` is true.
+ * Deduplicated selectable template catalog.
+ * Excludes blank starters and local one-shot pilots; includes Godot templates only when `godotEnabled` is true.
  */
 export function collectSelectableTemplates(
   catalog?: readonly StudioEngineCatalogItem[],
   godotEnabled = false,
 ): StudioTemplateCatalogItem[] {
-  const base = collectBaseTemplates(catalog).filter((tpl) => godotEnabled || tpl.engineId !== "godot-4");
+  const base = collectBaseTemplates(catalog).filter(
+    (tpl) => (godotEnabled || tpl.engineId !== "godot-4") && tpl.skeletonId !== LOCAL_HARBOR_POST_SKELETON_ID,
+  );
   const merged: StudioTemplateCatalogItem[] = [];
   const seen = new Set<string>();
-  for (const tpl of [HARBOR_POST_PILOT_TEMPLATE, ...base]) {
+  for (const tpl of base) {
     if (seen.has(tpl.skeletonId)) continue;
     seen.add(tpl.skeletonId);
     merged.push(tpl);
@@ -171,9 +143,7 @@ function featuredRankFor(skeletonId: string): number {
 export function buildWelcomeRemixCards(options: BuildWelcomeRemixOptions = {}): WelcomeRemixCardSpec[] {
   const godotEnabled = Boolean(options.godotEnabled);
   const filter: WelcomeRemixFilter = options.filter ?? "all";
-  const locale: WorkbenchLocale = options.locale ?? "zh-CN";
   const templates = collectSelectableTemplates(options.catalog, godotEnabled);
-
   const cards: WelcomeRemixCardSpec[] = templates.map((tpl) => {
     const engineShort = tpl.engineId === "three-3d" ? "3D" : tpl.engineId === "godot-4" ? "Godot 4" : "2D";
     return {
@@ -187,9 +157,6 @@ export function buildWelcomeRemixCards(options: BuildWelcomeRemixOptions = {}): 
       coverImage: resolveTemplateCoverImage(tpl),
       palette: tpl.palette,
       remixPrompt: resolveRemixPromptSuggestion(tpl),
-      ...(tpl.skeletonId === LOCAL_HARBOR_POST_SKELETON_ID
-        ? { initialPrompt: getHarborPilotInitialPrompt(locale) }
-        : {}),
       engineLabel: engineDisplayName(tpl.engineId),
       badgeText: `${engineShort} · ${tpl.aspect}`,
       featuredRank: featuredRankFor(tpl.skeletonId),

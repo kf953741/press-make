@@ -56,10 +56,8 @@ import {
   resolveTemplateCoverImage,
 } from "./rail-templates-craft/index.js";
 import {
-  HARBOR_POST_PILOT_TEMPLATE,
   buildWelcomeRemixCards,
   countSelectableTemplates,
-  getHarborPilotInitialPrompt,
   renderWelcomeRemixFilters,
   renderWelcomeRemixGallery,
   type WelcomeRemixFilter,
@@ -1729,15 +1727,18 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     return "Sunlit Cove";
   }
 
+  function getHarborPilotInitialPrompt(locale: string): string {
+    const harborPilot = LOCAL_PLAYABLE_PILOTS[LOCAL_HARBOR_POST_SKELETON_ID];
+    return locale === "en-US" ? harborPilot.welcomeExampleEn : harborPilot.welcomeExampleZh;
+  }
+
   function selectableTemplatesForEngine(
     catalog: readonly StudioEngineCatalogItem[],
     engineId: StudioEngineCatalogItem["engineId"],
   ): StudioTemplateCatalogItem[] {
-    const base = [...resolveTemplatesForEngine(catalog, engineId)];
-    if (engineId === "three-3d" && !base.some((item) => item.skeletonId === LOCAL_HARBOR_POST_SKELETON_ID)) {
-      base.unshift(HARBOR_POST_PILOT_TEMPLATE);
-    }
-    return base;
+    return resolveTemplatesForEngine(catalog, engineId).filter(
+      (item) => item.skeletonId !== LOCAL_HARBOR_POST_SKELETON_ID,
+    );
   }
 
   function updateWelcomeTemplateCount(): void {

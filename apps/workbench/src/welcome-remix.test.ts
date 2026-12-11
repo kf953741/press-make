@@ -98,21 +98,67 @@ describe("Welcome Remix-First Playable Gallery", () => {
     vi.unstubAllGlobals();
   });
 
-  it("orders Plan A curated 4-card gallery with Harbor first, keeps Home filters to 推荐/3D/2D, and counts selectable templates accurately", () => {
+  it("orders Plan A curated 4-card gallery with Reedlight Post first, keeps Home filters to 推荐/3D/2D, excludes Harbor Post, and counts selectable templates accurately", () => {
     const featured4 = buildWelcomeRemixCards({ godotEnabled: false, filter: "all" });
     expect(featured4.map((c) => c.skeletonId)).toEqual([
-      "harbor-post-pilot",
+      "reedlight-post",
       "unbound-nightline",
       "toy-warehouse-night-race",
       "alpine-drift",
     ]);
-    expect(featured4[0]!.initialPrompt).toBeTruthy();
+    expect(featured4[0]!.coverImage).toBe("./media/tpl-reedlight-post.webp");
 
     const defaultAll = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 20 });
-    expect(defaultAll.length).toBe(13);
+    expect(defaultAll.length).toBe(12);
+    expect(defaultAll.some((c) => c.skeletonId === "harbor-post-pilot")).toBe(false);
     expect(defaultAll.every((c) => c.engineId !== "godot-4")).toBe(true);
-    expect(countSelectableTemplates(undefined, false)).toBe(13);
-    expect(countSelectableTemplates(undefined, true)).toBe(16);
+    expect(countSelectableTemplates(undefined, false)).toBe(12);
+    expect(countSelectableTemplates(undefined, true)).toBe(15);
+    expect(
+      buildWelcomeRemixCards({
+        catalog: [
+          {
+            engineId: "three-3d",
+            displayName: "Three.js 3D",
+            tagline: "",
+            defaultSkeletonId: "reedlight-post",
+            defaultProjectName: "Reedlight Post",
+            blankSkeletonId: "blank",
+            blankProjectName: "My 3D Game",
+            blankTagline: "",
+            requiresLocalRuntime: false,
+            templates: [
+              {
+                skeletonId: "harbor-post-pilot",
+                engineId: "three-3d",
+                name: "Harbor Post",
+                nameZh: "港湾送信",
+                genre: "轻艇航行",
+                aspect: "16:9",
+                tagline: "",
+                defaultSceneId: "main",
+                palette: ["#1E4E6E", "#2E86AB", "#F59E0B"],
+                highlights: ["3D"],
+                starterPromptRecipes: ["test"],
+              },
+              {
+                skeletonId: "reedlight-post",
+                engineId: "three-3d",
+                name: "Reedlight Post",
+                nameZh: "苇灯邮航",
+                genre: "水上邮航",
+                aspect: "16:9",
+                tagline: "",
+                defaultSceneId: "main",
+                palette: ["#1E4E6E", "#2E86AB", "#F59E0B"],
+                highlights: ["3D"],
+                starterPromptRecipes: ["test"],
+              },
+            ],
+          },
+        ],
+      }).map((c) => c.skeletonId),
+    ).toEqual(["reedlight-post"]);
     expect(getWelcomeRemixFilterOptions(false).map((o) => o.id)).toEqual(["all", "three-3d", "phaser-2d"]);
     // Home filter strip stays strictly Featured / 3D / 2D even when Godot plugin is enabled (Godot stays in full modal catalog).
     expect(getWelcomeRemixFilterOptions(true).map((o) => o.id)).toEqual(["all", "three-3d", "phaser-2d"]);
