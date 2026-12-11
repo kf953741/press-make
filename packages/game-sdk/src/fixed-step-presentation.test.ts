@@ -45,4 +45,27 @@ describe("local fixed-step presentation",()=>{
     expect(s.sample(NaN,dt).x).toBe(80);
     expect(()=>s.sample(0,0)).toThrow(/positive/);
   });
+
+  it.each([1 / 120, 0.011])("eliminates camera-player gap jitter across 60Hz ticks at frameDt=%f", (frameDt) => {
+    const speed = 70;
+    const state = { x: 0, heading: 0 };
+    const poses = createFixedStepPresentation(state, snapshot, blend);
+    let acc = 0;
+    let camX = -6.15;
+    const gaps: number[] = [];
+    for (let f = 0; f < 240; f++) {
+      acc += frameDt;
+      while (acc >= dt) {
+        state.x += speed * dt;
+        poses.capture(state);
+        acc -= dt;
+      }
+      const sampled = poses.sample(acc, dt);
+      const k = 1 - Math.exp(-frameDt * 9.5);
+      camX += (sampled.x - 6.15 - camX) * k;
+      if (f >= 120) gaps.push(sampled.x - camX);
+    }
+    const maxDelta = Math.max(...gaps.slice(1).map((g, i) => Math.abs(g - gaps[i]!)));
+    expect(maxDelta).toBeLessThan(1e-4);
+  });
 });

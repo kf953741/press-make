@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import type { AlpineDriftSim } from "./sim.js";
 import { COURSE_LENGTH, centerX, terrainCover, terrainHeight, terrainNormal } from "./terrain.js";
-import { DEFAULT_RIDERS, type AlpineState, type AlpineTuning, type JumpRamp, type ObjectRef, type RiderId, type SkiRing } from "./types.js";
+import { DEFAULT_RIDERS, type AlpineState, type AlpineTuning, type JumpRamp, type ObjectRef, type PlayerPose, type RiderId, type SkiRing } from "./types.js";
 import { createRiderController } from "./rider.js";
 import { createAlpineVfx } from "./vfx.js";
 
@@ -15,7 +15,7 @@ export interface AlpineView {
   triggerLandingBurst(impact: number): void;
   rebuildCourse(sim: AlpineDriftSim): void;
   reset(sim: AlpineDriftSim): void;
-  render(sim: AlpineDriftSim, dt: number, tuning: AlpineTuning): void;
+  render(sim: AlpineDriftSim, dt: number, tuning: AlpineTuning, poseOverride?: Readonly<PlayerPose>): void;
   objects(state: AlpineState): ObjectRef[];
   pickAtNormalized(normX: number, normY: number, state: AlpineState): ObjectRef | null;
   dispose(): void;
@@ -761,7 +761,7 @@ function createCanvas2DFallbackView(stage: HTMLElement, initialSim: AlpineDriftS
       simRef = sim;
       elapsed = 0;
     },
-    render(sim: AlpineDriftSim, dt: number) {
+    render(sim: AlpineDriftSim, dt: number, _tuning: AlpineTuning, poseOverride?: Readonly<PlayerPose>) {
       simRef = sim;
       elapsed += dt;
       if (!ctx) return;
@@ -769,7 +769,7 @@ function createCanvas2DFallbackView(stage: HTMLElement, initialSim: AlpineDriftS
       const w = canvas.width;
       const h = canvas.height;
       const state = sim.state;
-      const p = state.player;
+      const p = poseOverride ?? state.player;
       const entry = entryFor(activeRider);
 
       // Sunlit alpine sky gradient
@@ -1483,10 +1483,10 @@ export function createAlpineView(stage: HTMLElement, initialSim: AlpineDriftSim,
       freshCamera = true;
       prevPhase = "";
     },
-    render(sim: AlpineDriftSim, dt: number, tuning: AlpineTuning) {
+    render(sim: AlpineDriftSim, dt: number, tuning: AlpineTuning, poseOverride?: Readonly<PlayerPose>) {
       simRef = sim;
       const state = sim.state;
-      const p = state.player;
+      const p = poseOverride ?? state.player;
       const paused = state.phase === "paused";
       const motionDt = paused ? 0 : Math.min(Math.max(dt, 0), 0.08);
       elapsed += motionDt;

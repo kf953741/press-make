@@ -405,7 +405,6 @@ export class StreetRaceSimulation {
     }
 
     const slipAngle = p.driftAmount * 0.44 * Math.sign(p.steer || 1);
-    p.visualYaw = p.heading + slipAngle;
 
     // Move car in world XZ
     p.pos.x += -Math.sin(p.heading) * p.speed * dt;
@@ -417,27 +416,36 @@ export class StreetRaceSimulation {
     const maxLat = ROAD_HALF_WIDTH - 1.28;
     if (Math.abs(proj.lateral) > maxLat) {
       const sign = Math.sign(proj.lateral);
+      const fwdX = -Math.sin(p.heading);
+      const fwdZ = -Math.cos(p.heading);
+      const outwardDot = (fwdX * proj.right.x + fwdZ * proj.right.z) * sign;
+
       p.pos.x = proj.pos.x + proj.right.x * sign * maxLat;
       p.pos.z = proj.pos.z + proj.right.z * sign * maxLat;
 
-      // Gently deflect heading back parallel to barrier so car NEVER gets stuck!
+      // Smoothly damp outward velocity & align heading parallel to barrier (no harsh per-tick snap)
       const headingErr = wrapAngleDelta(proj.heading - p.heading);
-      if (headingErr * sign > 0 || Math.abs(headingErr) > 0.12) {
-        p.heading += headingErr * Math.min(1, dt * 11 + 0.28);
+      if (outwardDot > 0.015 || Math.abs(headingErr) > 0.22) {
+        const alignRate =
+          outwardDot > 0.015
+            ? Math.min(0.42, dt * (9 + outwardDot * 14))
+            : Math.min(0.28, dt * 7);
+        p.heading += headingErr * alignRate;
       }
-      if (p.speed > 20 && this.impactSoundCooldown <= 0) {
+      if (p.speed > 20 && outwardDot > 0.08 && this.impactSoundCooldown <= 0) {
         this.wallHitCount += 1;
         this.impactSoundCooldown = 0.25;
         const impactPos = p.pos.clone().addScaledVector(proj.right, sign * 0.9);
         impactPos.y = 0.35;
         const awayDir = proj.right.clone().multiplyScalar(-sign);
-        this.events.onCollision?.(impactPos, awayDir, Math.min(1, p.speed / 65));
+        this.events.onCollision?.(impactPos, awayDir, Math.min(1, (p.speed * outwardDot) / 35));
       }
-      p.speed *= Math.max(0.86, 1 - Math.abs(headingErr) * 0.22);
+      p.speed *= Math.max(0.88, 1 - Math.max(0, outwardDot) * 0.18);
       p.lateral = sign * maxLat;
     } else {
       p.lateral = proj.lateral;
     }
+    p.visualYaw = p.heading + slipAngle;
 
     const deltaS = this.track.signedDeltaS(prevS, proj.s);
     p.s = proj.s;

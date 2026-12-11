@@ -1,3 +1,79 @@
+import {
+  auditProjectFixedStepInterpolation,
+  inspectFixedStepInterpolationSource,
+  type FixedStepInterpolationDiagnostic,
+} from "@pressmake/protocol";
+
+export {
+  auditProjectFixedStepInterpolation as auditFixedStepPresentation,
+  inspectFixedStepInterpolationSource,
+  type FixedStepInterpolationDiagnostic,
+};
+
+export interface FixedStepMotionSample {
+  readonly actorX: number;
+  readonly actorZ?: number;
+  readonly cameraX: number;
+  readonly cameraZ?: number;
+}
+
+export interface FixedStepMotionJitterSummary {
+  readonly frames: number;
+  readonly zeroAdvanceFrames: number;
+  readonly minActorStepMeters: number;
+  readonly maxActorStepMeters: number;
+  readonly actorStepSawtoothMeters: number;
+  readonly maxCameraGapDeltaMeters: number;
+  readonly cameraGapPeakToPeakMeters: number;
+  readonly jittery: boolean;
+}
+
+/**
+ * Evaluates frame-to-frame actor displacement and camera-to-actor gap stability across
+ * rendered frames (e.g. 120 Hz / 8.33ms or non-aligned 11ms intervals stepping a 60 Hz sim).
+ */
+export function summarizeFixedStepMotionJitter(
+  samples: readonly FixedStepMotionSample[],
+  options?: { readonly movingThresholdMeters?: number; readonly jitterThresholdMeters?: number },
+): FixedStepMotionJitterSummary | undefined {
+  if (samples.length < 4) return undefined;
+  const movingThreshold = options?.movingThresholdMeters ?? 1e-4;
+  const jitterThreshold = options?.jitterThresholdMeters ?? 0.05;
+  const actorSteps: number[] = [];
+  const camGaps: number[] = [];
+  const camGapDeltas: number[] = [];
+
+  for (let i = 0; i < samples.length; i++) {
+    const cur = samples[i]!;
+    const gap = Math.hypot(cur.actorX - cur.cameraX, (cur.actorZ ?? 0) - (cur.cameraZ ?? 0));
+    camGaps.push(gap);
+    if (i === 0) continue;
+    const prev = samples[i - 1]!;
+    const step = Math.hypot(cur.actorX - prev.actorX, (cur.actorZ ?? 0) - (prev.actorZ ?? 0));
+    actorSteps.push(step);
+    camGapDeltas.push(Math.abs(gap - camGaps[i - 1]!));
+  }
+
+  const maxActorStepMeters = Math.max(...actorSteps);
+  const minActorStepMeters = Math.min(...actorSteps);
+  const actorStepSawtoothMeters = maxActorStepMeters - minActorStepMeters;
+  const zeroAdvanceFrames =
+    maxActorStepMeters > movingThreshold ? actorSteps.filter((step) => step <= movingThreshold).length : 0;
+  const maxCameraGapDeltaMeters = Math.max(...camGapDeltas);
+  const cameraGapPeakToPeakMeters = Math.max(...camGaps) - Math.min(...camGaps);
+
+  return {
+    frames: samples.length,
+    zeroAdvanceFrames,
+    minActorStepMeters: Number(minActorStepMeters.toFixed(6)),
+    maxActorStepMeters: Number(maxActorStepMeters.toFixed(6)),
+    actorStepSawtoothMeters: Number(actorStepSawtoothMeters.toFixed(6)),
+    maxCameraGapDeltaMeters: Number(maxCameraGapDeltaMeters.toFixed(6)),
+    cameraGapPeakToPeakMeters: Number(cameraGapPeakToPeakMeters.toFixed(6)),
+    jittery: zeroAdvanceFrames > 0 || maxCameraGapDeltaMeters > jitterThreshold,
+  };
+}
+
 /** Optional host-side diagnostic, not a GPU FPS or input latency measurement. */
 export function summarizeFrameCadence(stamps: readonly number[]) {
   if (stamps.length > 2400 || stamps.some(stamp => !Number.isFinite(stamp))) return undefined;

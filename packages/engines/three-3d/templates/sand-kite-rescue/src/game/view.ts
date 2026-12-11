@@ -17,9 +17,29 @@ import {
 } from "@pressmake/three-runtime";
 import type { ObjectRef, QualityRuntimeMetrics, SandKiteRescueSim, SandKiteTuning } from "./sim.js";
 
+export interface SandKiteRenderPose {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly heading: number;
+  readonly carveAngle: number;
+  readonly speed: number;
+  readonly normal: readonly [number, number, number];
+  readonly grounded: boolean;
+  readonly boosting: boolean;
+  readonly airTime: number;
+  readonly lastLandingImpact: number;
+}
+
 export interface SandKiteViewHandle {
   readonly audio: LayeredAudioEngine;
-  render(sim: SandKiteRescueSim, dt: number, tuning: SandKiteTuning, present?: boolean): void;
+  render(
+    sim: SandKiteRescueSim,
+    dt: number,
+    tuning: SandKiteTuning,
+    present?: boolean,
+    poseOverride?: Readonly<SandKiteRenderPose>,
+  ): void;
   reset(sim: SandKiteRescueSim, present?: boolean): void;
   setTuning(tuning: SandKiteTuning): void;
   objects(sim: SandKiteRescueSim): ObjectRef[];
@@ -373,7 +393,7 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
   let paintedTrailPoints = 0;
   const trailMatrix = new THREE.Matrix4();
   const projected = new THREE.Vector3();
-  function renderCanvas2dFallback(s: SandKiteRescueSim): void {
+  function renderCanvas2dFallback(s: SandKiteRescueSim, st: SandKiteRescueSim["state"] = s.state): void {
     const ctx = rt.ctx2d;
     if (!ctx) return;
     const w = rt.canvas.width;
@@ -390,9 +410,8 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
     ctx.fillStyle = sandGrad;
     ctx.fillRect(0, h * 0.52, w, h * 0.48);
 
-    const st = s.state;
     const px = w * 0.5 + Math.max(-0.35, Math.min(0.35, st.x * 0.008)) * w;
-    const py = h * 0.72 - Math.min(h * 0.2, st.altitude * 8);
+    const py = h * 0.72 - Math.min(h * 0.2, (st.y - s.terrain.sample(st.x, st.z).height) * 8);
 
     function project(x: number, y: number, z: number) {
       projected.set(x,y,z).project(camera);
@@ -446,10 +465,16 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
     ctx.fillRect(px - 18, py - 2, 36, 8);
   }
 
-  function render(s: SandKiteRescueSim, dt: number, tuning: SandKiteTuning, present = true): void {
+  function render(
+    s: SandKiteRescueSim,
+    dt: number,
+    tuning: SandKiteTuning,
+    present = true,
+    poseOverride?: Readonly<SandKiteRenderPose>,
+  ): void {
     const t0 = performance.now();
     elapsed += dt;
-    const st = s.state;
+    const st = poseOverride ? { ...s.state, ...poseOverride } : s.state;
 
     setTuning(tuning);
 
@@ -550,7 +575,7 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
     if (rt.renderer) {
       rt.renderer.render(scene, camera);
     } else {
-      renderCanvas2dFallback(s);
+      renderCanvas2dFallback(s, st);
     }
     frameTracker.record(performance.now() - t0);
   }

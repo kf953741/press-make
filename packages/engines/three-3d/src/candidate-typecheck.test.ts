@@ -147,7 +147,7 @@ describe("Three.js candidate semantic typecheck gate", () => {
       const workDir = await makeTempDir(`pm-tc-dev-${templateId}-`);
       await devEngine.scaffold(workDir, templateId, `Dev ${templateId}`);
       const report = await devEngine.validate(workDir, LIMITS);
-      expect(report.issues.filter((i) => i.severity === "error"), `dev template ${templateId}`).toEqual([]);
+      expect(report.issues, `dev template ${templateId}`).toEqual([]);
       expect(report.ok, `dev template ${templateId}`).toBe(true);
     }
 
@@ -300,4 +300,61 @@ describe("Three.js candidate semantic typecheck gate", () => {
     expect(missingReport.ok).toBe(false);
     expect(missingReport.issues.some((i) => i.code === "TYPECHECK_ERROR" && /typecheck payload missing/i.test(i.message))).toBe(true);
   }, 45_000);
+
+  it("flags uninterpolated fixed-step rAF loops via UNINTERPOLATED_FIXED_STEP_LOOP and clears when createFixedStepPresentation is used", async () => {
+    const engine = new Three3DEngineAdapter();
+    const dir = await makeTempDir("pm-tc-fixedstep-guard-");
+    await engine.scaffold(dir, "blank", "Fixed Step Guard");
+
+    const badMain = [
+      "const FIXED_DT = 1 / 60;",
+      "let accumulator = 0;",
+      "let posX = 0;",
+      "function animate() {",
+      "  requestAnimationFrame(animate);",
+      "  accumulator += 1 / 120;",
+      "  while (accumulator >= FIXED_DT) {",
+      "    posX += 1;",
+      "    accumulator -= FIXED_DT;",
+      "  }",
+      "  void posX;",
+      "}",
+      "requestAnimationFrame(animate);",
+    ].join("\n");
+    await writeFile(path.join(dir, "src", "main.ts"), badMain, "utf8");
+
+    const warned = await engine.validate(dir, LIMITS);
+    expect(warned.ok).toBe(true);
+    expect(warned.issues).toContainEqual(
+      expect.objectContaining({
+        severity: "warning",
+        code: "UNINTERPOLATED_FIXED_STEP_LOOP",
+        file: "src/main.ts",
+      }),
+    );
+
+    const fixedMain = [
+      'import { createFixedStepPresentation, lerpPresentationValue } from "@pressmake/game-sdk";',
+      "const FIXED_DT = 1 / 60;",
+      "let accumulator = 0;",
+      "let posX = 0;",
+      "const presentation = createFixedStepPresentation({ x: 0 }, (s) => ({ ...s }), (a, b, alpha) => ({ x: lerpPresentationValue(a.x, b.x, alpha) }));",
+      "function animate() {",
+      "  requestAnimationFrame(animate);",
+      "  accumulator += 1 / 120;",
+      "  while (accumulator >= FIXED_DT) {",
+      "    posX += 1;",
+      "    presentation.capture({ x: posX });",
+      "    accumulator -= FIXED_DT;",
+      "  }",
+      "  void presentation.sample(accumulator, FIXED_DT);",
+      "}",
+      "requestAnimationFrame(animate);",
+    ].join("\n");
+    await writeFile(path.join(dir, "src", "main.ts"), fixedMain, "utf8");
+
+    const clean = await engine.validate(dir, LIMITS);
+    expect(clean.ok).toBe(true);
+    expect(clean.issues).toEqual([]);
+  });
 });

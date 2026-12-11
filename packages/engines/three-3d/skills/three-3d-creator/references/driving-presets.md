@@ -228,6 +228,7 @@ export function mountNightStreet(
 ```
 
 ## Driving guardrails
+- **120 Hz fixed-step presentation (mandatory)**: Any custom `while (accumulator >= FIXED_DT)` loop MUST wrap player & rival poses in `@pressmake/game-sdk` `createFixedStepPresentation` (`lerpPresentationValue` / `lerpPresentationAngle`), call `capture()` after each fixed step and `reset()` on spawn/recovery/restart, sample `alpha` **once** per render frame for hero mesh, rivals, chase camera, and VFX mounts, and drive camera shake/wet-road ripples/rain with continuous `renderTime += frameDt` (never stepped `simTime`).
 - Banked clearance: anchor cliffs/buildings deep (`y <= -12m` / `-35m`), tilt/lower bridge crossbeams under banked turns (`roadHalfWidth * Math.sin(|bank|) + 0.9m`).
 - Kart rivals must reuse the hero GLB via `cloneHeroAssetForOpponent` with distinct livery/numbers; open cockpits always show a driver.
 - Articulated hero vehicles (zero-Blender 100K/2K/Draco): generate with `assetProfile: "articulated-vehicle"` + `assetTier: "hero"`, process with `role: "vehicle_prop"` + `budgetTier: "hero"`, and bind rolling/steering via `createVehicleWheelRigController` / `mountVehicleWheelRig` (`deltaDistance / radius`, front-only `steerPivot`, spinning `spinPivot`, stationary brake calipers on `steerPivot`). Never drive welded wheels (`readyForAnimation: false`); mount `wheelMode: "pbr-replacement"` wheels only onto clean wheel-less chassis using `wheelFit`.

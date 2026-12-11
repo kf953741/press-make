@@ -1,7 +1,8 @@
+import { createFixedStepPresentation, lerpPresentationAngle, lerpPresentationValue } from "@pressmake/game-sdk";
 import configFile from "./config.json" with { type: "json" };
 import { initDormantPreviewBridge, type TuningSpecLike } from "./game/previewBridge.js";
 import { SCENE_ID, STEP, SandKiteRescueSim, type Phase, type SandKiteInput, type SandKiteTuning } from "./game/sim.js";
-import { createSandKiteView } from "./game/view.js";
+import { createSandKiteView, type SandKiteRenderPose } from "./game/view.js";
 
 declare global {
   interface Window {
@@ -50,6 +51,42 @@ const endRestartBtn = find<HTMLButtonElement>("btn-restart");
 
 const sim = new SandKiteRescueSim(initialTuning, initialSeed, initialSceneId);
 const view = createSandKiteView(stageEl, sim);
+
+const readPose = (): SandKiteRenderPose => ({
+  x: sim.state.x,
+  y: sim.state.y,
+  z: sim.state.z,
+  heading: sim.state.heading,
+  carveAngle: sim.state.carveAngle,
+  speed: sim.state.speed,
+  normal: [sim.state.normal[0], sim.state.normal[1], sim.state.normal[2]],
+  grounded: sim.state.grounded,
+  boosting: sim.state.boosting,
+  airTime: sim.state.airTime,
+  lastLandingImpact: sim.state.lastLandingImpact,
+});
+
+const presentation = createFixedStepPresentation(
+  readPose(),
+  (src) => ({ ...src, normal: [src.normal[0], src.normal[1], src.normal[2]] as const }),
+  (a, b, alpha) => ({
+    x: lerpPresentationValue(a.x, b.x, alpha),
+    y: lerpPresentationValue(a.y, b.y, alpha),
+    z: lerpPresentationValue(a.z, b.z, alpha),
+    heading: lerpPresentationAngle(a.heading, b.heading, alpha),
+    carveAngle: lerpPresentationValue(a.carveAngle, b.carveAngle, alpha),
+    speed: lerpPresentationValue(a.speed, b.speed, alpha),
+    normal: [
+      lerpPresentationValue(a.normal[0], b.normal[0], alpha),
+      lerpPresentationValue(a.normal[1], b.normal[1], alpha),
+      lerpPresentationValue(a.normal[2], b.normal[2], alpha),
+    ] as const,
+    grounded: alpha >= 0.5 ? b.grounded : a.grounded,
+    boosting: alpha >= 0.5 ? b.boosting : a.boosting,
+    airTime: lerpPresentationValue(a.airTime, b.airTime, alpha),
+    lastLandingImpact: lerpPresentationValue(a.lastLandingImpact, b.lastLandingImpact, alpha),
+  }),
+);
 
 const pressedCodes = new Set<string>();
 const heldPointers = new Map<number, string>();
@@ -149,6 +186,7 @@ function restart(start?: StartOpt | number, autoPlay = true) {
   window.clearTimeout(toastTimer);
   toastEl.hidden = true;
   accumulator = 0;
+  presentation.reset(readPose());
   clearControls();
   view.reset(sim, automaticStep);
   if (autoPlay) view.audio.unlock(); else view.audio.suspend();
@@ -200,6 +238,7 @@ startBtn.addEventListener("click", () => {
   view.audio.unlock();
   sim.start();
   accumulator = 0;
+  presentation.reset(readPose());
   clearControls();
   syncUi(true);
 });
@@ -214,6 +253,7 @@ function setPaused(paused: boolean): void {
   if (paused !== (sim.phase === "paused")) sim.togglePause();
   clearControls();
   accumulator = 0;
+  presentation.reset(readPose());
   if (paused) view.audio.suspend();
   else view.audio.unlock();
   syncUi(true);
@@ -289,6 +329,7 @@ window.__PRESSMAKE__ = {
   start: (start?: StartOpt | number) => {
     if (start === undefined && sim.phase === "menu") {
       sim.start();
+      presentation.reset(readPose());
       syncUi(true);
       return snapshot();
     }
@@ -302,6 +343,7 @@ window.__PRESSMAKE__ = {
   setAutomaticStep(enabled: boolean) {
     automaticStep = enabled;
     accumulator = 0;
+    presentation.reset(readPose());
   },
   applyConfigPatch,
   setConfig: (next: Record<string, unknown>) =>
@@ -312,7 +354,8 @@ window.__PRESSMAKE__ = {
     const tuning = sim.getTuning();
     for (let i = 0; i < n && sim.phase === "playing"; i++) {
       sim.step(controls);
-      view.render(sim, STEP, tuning, i === n - 1 || sim.phase !== "playing");
+      presentation.capture(readPose());
+      view.render(sim, STEP, tuning, i === n - 1 || sim.phase !== "playing", presentation.sample(STEP, STEP));
     }
     syncUi(true);
     return snapshot();
@@ -360,11 +403,13 @@ function loop(now: number): void {
     const input = readInput();
     while (accumulator >= STEP && sim.phase === "playing") {
       sim.step(input);
+      presentation.capture(readPose());
       (globalThis as typeof globalThis & { __pmSampleNow?: () => void }).__pmSampleNow?.();
       accumulator -= STEP;
     }
   }
-  if (automaticStep) view.render(sim, dt, sim.getTuning());
+  const sampledPose = presentation.sample(automaticStep && sim.phase === "playing" ? accumulator : STEP, STEP);
+  if (automaticStep) view.render(sim, dt, sim.getTuning(), true, sampledPose);
   syncUi();
   animation = requestAnimationFrame(loop);
 }

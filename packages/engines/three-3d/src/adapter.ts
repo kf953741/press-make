@@ -632,9 +632,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         allowedSdkImports: GAME_SDK_IMPORTS,
         limits: { ...limits, timeoutMs: Math.max(0, limits.timeoutMs - (Date.now() - start)) },
       });
-      if (!tc.ok) {
-        issues.push(...tc.issues);
-      }
+      issues.push(...tc.issues);
     } catch (err) {
       if (limits.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
         throw err;

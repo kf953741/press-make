@@ -2,7 +2,10 @@ import * as THREE from "three";
 import { attachPressMakeSceneProbe, isSoftwareWebGlContext } from "@pressmake/three-runtime";
 import { createReactiveWater } from "@pressmake/three-runtime/reactive-water";
 import {
+  createFixedStepPresentation,
   createStageDirectEditBridge,
+  lerpPresentationAngle,
+  lerpPresentationValue,
   samplePlaytestSimulationTick,
   type StageDirectEditObject,
   type StageEditablePropSpec,
@@ -304,6 +307,7 @@ function bootHarborPostPilot(): void {
   let phase: GamePhase = "menu";
   let automaticStep = true;
   let accumulator = 0;
+  let renderTime = 0;
   let lastFrameMs = performance.now();
   // The preview server controls Workbench mute through its authenticated parent channel.
   let muted = false;
@@ -985,16 +989,52 @@ function bootHarborPostPilot(): void {
     }
   }
 
-  function syncCameraAndVisuals(immediateSnap: boolean, animDt: number): void {
-    const moving = Math.abs(simState.speed) > 0.04;
+  interface BoatRenderPose {
+    readonly x: number;
+    readonly z: number;
+    readonly heading: number;
+    readonly speed: number;
+    readonly pitchRad: number;
+    readonly rollRad: number;
+  }
+
+  const readBoatPose = (): BoatRenderPose => ({
+    x: simState.x,
+    z: simState.z,
+    heading: simState.heading,
+    speed: simState.speed,
+    pitchRad: simState.pitchRad,
+    rollRad: simState.rollRad,
+  });
+
+  const boatPresentation = createFixedStepPresentation<BoatRenderPose>(
+    readBoatPose(),
+    (src) => ({ ...src }),
+    (a, b, alpha) => ({
+      x: lerpPresentationValue(a.x, b.x, alpha),
+      z: lerpPresentationValue(a.z, b.z, alpha),
+      heading: lerpPresentationAngle(a.heading, b.heading, alpha),
+      speed: lerpPresentationValue(a.speed, b.speed, alpha),
+      pitchRad: lerpPresentationValue(a.pitchRad, b.pitchRad, alpha),
+      rollRad: lerpPresentationValue(a.rollRad, b.rollRad, alpha),
+    }),
+  );
+
+  function syncCameraAndVisuals(
+    immediateSnap: boolean,
+    animDt: number,
+    poseOverride?: Readonly<BoatRenderPose>,
+  ): void {
+    const poseState = poseOverride ?? readBoatPose();
+    const moving = Math.abs(poseState.speed) > 0.04;
     if (immediateSnap || isReducedMotion() || !moving) {
       if (immediateSnap || !moving) {
         // Keep camera heading rock-steady when moored at berth or snapped!
-        if (immediateSnap) cameraHeading = simState.heading;
+        if (immediateSnap) cameraHeading = poseState.heading;
       }
     }
     if (moving) {
-      let diff = simState.heading - cameraHeading;
+      let diff = poseState.heading - cameraHeading;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
       cameraHeading += diff * (immediateSnap || isReducedMotion() ? 1 : Math.min(1, animDt * 5.5));
@@ -1003,14 +1043,14 @@ function bootHarborPostPilot(): void {
     // Boat visual transform (strictly stationary when moored at berth!)
     const bob =
       moving && !isReducedMotion()
-        ? Math.sin(simState.elapsedSec * 3.1 + simState.swellPhase0) * 0.04
+        ? Math.sin(renderTime * 3.1 + simState.swellPhase0) * 0.04
         : 0;
-    boatRoot.position.set(simState.x, 0.06 + bob, simState.z);
-    boatRoot.rotation.set(simState.pitchRad, -simState.heading, simState.rollRad);
-    pennant.rotation.y = moving && !isReducedMotion() ? Math.sin(simState.elapsedSec * 9) * 0.25 : 0;
+    boatRoot.position.set(poseState.x, 0.06 + bob, poseState.z);
+    boatRoot.rotation.set(poseState.pitchRad, -poseState.heading, poseState.rollRad);
+    pennant.rotation.y = moving && !isReducedMotion() ? Math.sin(renderTime * 9) * 0.25 : 0;
 
     // Update Buoy Gate active/cleared beacon lights
-    const pulse = isReducedMotion() ? 0.75 : 0.65 + 0.35 * Math.sin(simState.elapsedSec * 4.5);
+    const pulse = isReducedMotion() ? 0.75 : 0.65 + 0.35 * Math.sin(renderTime * 4.5);
     for (let i = 0; i < buoyVisuals.length; i += 1) {
       const vis = buoyVisuals[i]!;
       const cleared = i < simState.buoysPassed;
@@ -1032,8 +1072,8 @@ function bootHarborPostPilot(): void {
       }
       vis.arrowMesh.visible = isNext;
       if (isNext) {
-        vis.arrowMesh.position.y = 2.75 + (isReducedMotion() ? 0 : Math.sin(simState.elapsedSec * 4) * 0.22);
-        vis.arrowMesh.rotation.y = simState.elapsedSec * 1.4;
+        vis.arrowMesh.position.y = 2.75 + (isReducedMotion() ? 0 : Math.sin(renderTime * 4) * 0.22);
+        vis.arrowMesh.rotation.y = renderTime * 1.4;
       }
     }
 
@@ -1045,7 +1085,7 @@ function bootHarborPostPilot(): void {
 
     // Anchor starter camera stager behind the boat's heading (`yaw = -cameraHeading`)
     cameraStager.setAnchor({
-      position: [simState.x, 0.55, simState.z],
+      position: [poseState.x, 0.55, poseState.z],
       headingRad: -cameraHeading,
       subjectRadius: 1.45,
     });
@@ -1126,15 +1166,15 @@ function bootHarborPostPilot(): void {
     }
     reactiveWater.stepFixed(simState.tick);
     handleSimEvents(events);
+    boatPresentation.capture(readBoatPose());
 
     cameraStager.step(HARBOR_FIXED_DT);
-    syncCameraAndVisuals(false, HARBOR_FIXED_DT);
     samplePlaytestSimulationTick();
   }
 
   function renderFrame(): void {
     reactiveWater.prepare(camera, {
-      time: simState.elapsedSec,
+      time: renderTime,
       waves: tuning.waterWaveStrength,
       reducedMotion: isReducedMotion(),
     });
@@ -1158,6 +1198,7 @@ function bootHarborPostPilot(): void {
 
     clearAllInputs();
     accumulator = 0;
+    renderTime = 0;
     recentEvents = [];
     statusMessage = "";
     statusKind = "normal";
@@ -1165,6 +1206,7 @@ function bootHarborPostPilot(): void {
     phase = autoPlay ? "playing" : "menu";
 
     simState = createHarborRunState(currentSeed);
+    boatPresentation.reset(readBoatPose());
     cameraHeading = simState.heading;
     reactiveWater.reset();
     eventAudio.reset(currentSeed);
@@ -1408,6 +1450,7 @@ function bootHarborPostPilot(): void {
     setAutomaticStep: (enabled: boolean) => {
       automaticStep = Boolean(enabled);
       accumulator = 0;
+      boatPresentation.reset(readBoatPose());
       lastFrameMs = performance.now();
     },
     step: (ticks = 1, rawInput?: string | Partial<HarborControlInput> | Record<string, unknown>) => {
@@ -1415,7 +1458,9 @@ function bootHarborPostPilot(): void {
       const override = coerceStepInput(rawInput);
       for (let i = 0; i < count; i += 1) {
         stepSimulationOnce(override);
+        renderTime += HARBOR_FIXED_DT;
       }
+      syncCameraAndVisuals(false, HARBOR_FIXED_DT, boatPresentation.sample(HARBOR_FIXED_DT, HARBOR_FIXED_DT));
       syncHud();
       renderFrame();
       return getSnapshot();
@@ -1592,6 +1637,7 @@ function bootHarborPostPilot(): void {
     rafId = requestAnimationFrame(animate);
     const rawDt = clamp((nowMs - lastFrameMs) / 1000, 0, 0.1);
     lastFrameMs = nowMs;
+    renderTime += rawDt;
 
     if (phase === "playing" && automaticStep) {
       accumulator = Math.min(accumulator + rawDt, HARBOR_FIXED_DT * 5);
@@ -1604,6 +1650,8 @@ function bootHarborPostPilot(): void {
           break;
         }
       }
+      const boatPose = boatPresentation.sample(phase === "playing" ? accumulator : HARBOR_FIXED_DT, HARBOR_FIXED_DT);
+      syncCameraAndVisuals(false, rawDt, boatPose);
       if (simState.tick !== previousTick) syncHud();
     } else if (phase !== "playing") {
       cameraStager.step(rawDt);

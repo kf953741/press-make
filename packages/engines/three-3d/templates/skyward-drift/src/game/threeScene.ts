@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { createFixedStepPresentation, lerpPresentationValue, type FixedStepPresentation } from "@pressmake/game-sdk";
 import {
   bindSceneLiveArtRecipe,
   type LiveArtRecipeBinding,
@@ -68,7 +69,17 @@ export class SkywardThreeScene {
   private ready = false;
   private accumSec = 0;
   private lastTs = 0;
+  private renderTime = 0;
+  private lastSimTick = 0;
   private rafId = 0;
+  private readonly playerPresentation: FixedStepPresentation<{
+    x: number;
+    y: number;
+    z: number;
+    vx: number;
+    roll: number;
+  }>;
+  private activeRenderPose = { x: 0, y: 0, z: 0, vx: 0, roll: 0 };
 
   constructor(
     container: HTMLElement,
@@ -81,6 +92,24 @@ export class SkywardThreeScene {
     this.sim = sim;
     this.readInput = readInput;
     this.onEvents = onEvents;
+    this.lastSimTick = sim.state.tick;
+    this.playerPresentation = createFixedStepPresentation(
+      {
+        x: sim.state.player.x,
+        y: sim.state.player.y,
+        z: sim.state.player.z,
+        vx: sim.state.player.vx,
+        roll: sim.state.player.roll,
+      },
+      (src) => ({ ...src }),
+      (a, b, alpha) => ({
+        x: lerpPresentationValue(a.x, b.x, alpha),
+        y: lerpPresentationValue(a.y, b.y, alpha),
+        z: lerpPresentationValue(a.z, b.z, alpha),
+        vx: lerpPresentationValue(a.vx, b.vx, alpha),
+        roll: lerpPresentationValue(a.roll, b.roll, alpha),
+      }),
+    );
 
     this.initRenderer();
     this.buildScene(heroAssetUrl);
@@ -291,23 +320,44 @@ export class SkywardThreeScene {
     }
   }
 
+  private readCurrentPlayerPose() {
+    const p = this.sim.state.player;
+    return { x: p.x, y: p.y, z: p.z, vx: p.vx, roll: p.roll };
+  }
+
   private loop(now: number): void {
     const dt = Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
     this.lastTs = now;
+    this.renderTime += dt;
+    if (this.sim.state.tick < this.lastSimTick) {
+      this.accumSec = 0;
+      this.playerPresentation.reset(this.readCurrentPlayerPose());
+    }
     if (this.sim.state.phase === "playing") {
       this.accumSec += dt;
-      while (this.accumSec >= 1 / 60) {
+      while (this.accumSec >= 1 / 60 && this.sim.state.phase === "playing") {
         this.accumSec -= 1 / 60;
         const evs = this.sim.step(this.readInput());
+        this.playerPresentation.capture(this.readCurrentPlayerPose());
         if (evs.length > 0) this.onEvents(evs);
       }
+    } else {
+      this.accumSec = 0;
+      this.playerPresentation.reset(this.readCurrentPlayerPose());
     }
+    this.lastSimTick = this.sim.state.tick;
     this.renderFrame();
     this.rafId = window.requestAnimationFrame((t) => this.loop(t));
   }
 
   private syncTransforms(): void {
-    const p = this.sim.state.player;
+    if (this.sim.state.tick < this.lastSimTick) {
+      this.playerPresentation.reset(this.readCurrentPlayerPose());
+      this.lastSimTick = this.sim.state.tick;
+    }
+    const remainder = this.sim.state.phase === "playing" ? this.accumSec : 1 / 60;
+    const p = this.playerPresentation.sample(remainder, 1 / 60);
+    this.activeRenderPose = p;
     this.gliderGroup.position.set(p.x, p.y, p.z);
     this.gliderGroup.rotation.z = p.roll;
     this.gliderGroup.rotation.y = -p.vx * 0.014;
@@ -320,10 +370,10 @@ export class SkywardThreeScene {
 
     const passed = new Set(this.sim.state.passedRingIds);
     for (const [id, mesh] of this.ringMeshes) {
-      mesh.rotation.z += 0.02;
+      mesh.rotation.z = this.renderTime * 1.2;
       mesh.visible = !passed.has(id);
     }
-    this.beaconGroup.rotation.y += 0.015;
+    this.beaconGroup.rotation.y = this.renderTime * 0.9;
 
     const selected = this.pickables.find((entry) => entry.objectId === this.selectedObjectId);
     if (selected) {
@@ -448,7 +498,7 @@ export class SkywardThreeScene {
         draw: () => {
           ctx.save();
           ctx.translate(gp.x * w, gp.y * h);
-          ctx.rotate(-this.sim.state.player.roll);
+          ctx.rotate(-this.activeRenderPose.roll);
           ctx.fillStyle = "#ff6b6b";
           ctx.beginPath();
           ctx.moveTo(0, -s * 0.75);

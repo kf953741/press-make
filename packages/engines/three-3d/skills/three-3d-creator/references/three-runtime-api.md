@@ -6,7 +6,7 @@ triggers: [three-runtime, api, original-game, onfixedstep, onreset, art-recipe, 
 
 # `@pressmake/three-runtime` Public API Quick Reference
 
-Each section gives the public import paths. Keep gameplay simulation deterministic inside `onFixedStep` and `onReset`, with presentation updates in `onFrame`.
+Each section gives the public import paths. Keep gameplay simulation deterministic inside `onFixedStep` and `onReset`, with presentation updates in `onFrame`. Any custom `while (accumulator >= FIXED_DT)` loop must use `@pressmake/game-sdk` `createFixedStepPresentation` (`capture()` per fixed step, `reset()` on spawn/restart, one `sample()` per render frame shared by actor, rivals, camera, and VFX) and continuous `renderTime += frameDt` for shake and ambient FX.
 
 ## 1. Shell & Deterministic Game Loop (`@pressmake/three-runtime` / `/original-game`)
 
