@@ -1,4 +1,5 @@
 import type { ArtRecipeFamilyId } from "@pressmake/protocol";
+import type { WorkbenchLocale } from "../i18n.js";
 import type { ProjectedStageObject, PressMakeDesktopBridge, StudioProjectSnapshot } from "../types.js";
 import type { CreatorSessionClient } from "../session/creator-session-client.js";
 import type { StageObjectInspectorPanel } from "../session/object-inspector.js";
@@ -24,6 +25,7 @@ export interface StudioUxCoordinatorOptions {
   readonly objectInspector: StageObjectInspectorPanel;
   readonly stage: SingleStageController;
   readonly getProjectSnapshot: () => StudioProjectSnapshot | null;
+  readonly getLocale?: () => WorkbenchLocale;
   readonly getShareRevision: () => number | null;
   readonly getEffectiveParamValue: (key: string, fallback: number | boolean) => number | boolean;
   readonly setActiveTab: (tab: "game" | "tuning" | "assets") => void;
@@ -50,6 +52,7 @@ export interface StudioUxCoordinator {
   clearComposerPromptStyle(): void;
   syncProjectState(snap: StudioProjectSnapshot | null): void;
   renderAll(): void;
+  refreshLocale(): void;
   syncEditAvailability(): void;
   dispose(): void;
 }
@@ -66,6 +69,7 @@ export function createStudioUxCoordinator(
     inputEl: composerInputEl,
     desktop: opts.desktop,
     placement: "welcome",
+    ...(opts.getLocale ? { getLocale: opts.getLocale } : {}),
     onSelectRecipeFamily: (family) => {
       if (family === null) draftStyles.delete(activeDraftOwner);
       else draftStyles.set(activeDraftOwner, family);
@@ -125,6 +129,7 @@ export function createStudioUxCoordinator(
     stage: opts.stage,
     isStageBindingLive,
     getProjectSnapshot: opts.getProjectSnapshot,
+    ...(opts.getLocale ? { getLocale: opts.getLocale } : {}),
     onApplied: () => opts.onStatusChange(),
     ...(opts.showToast ? { showToast: opts.showToast } : {}),
   });
@@ -246,6 +251,10 @@ export function createStudioUxCoordinator(
       artRecipeSwitcher.render();
       feelAbPanel.render();
       shareFeedbackPanel.render();
+    },
+    refreshLocale() {
+      sharedBrief.refreshLocale();
+      artRecipeSwitcher.refreshLocale();
     },
     syncEditAvailability() {
       const key = JSON.stringify([

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ART_RECIPE_FAMILY_IDS,
   ART_RECIPE_PRESETS,
+  readArtRecipePromptPreference,
+  resolveArtRecipeForPrompt,
   type ArtRecipeFamilyId,
   type CreatorSessionSnapshot,
   type DispatchEditCommandResponse,
@@ -9,6 +11,7 @@ import {
   type FixedVersionSharePayload,
   type PlaytestShareFeedback,
 } from "@pressmake/protocol";
+import type { WorkbenchLocale } from "../i18n.js";
 import { CreatorSessionClient } from "../session/creator-session-client.js";
 import type { SingleStageController } from "../stage-controller.js";
 import type {
@@ -593,6 +596,207 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     await vi.waitFor(() => expect(stageApplied.map((a) => a.recipeId)).toEqual([
       "sunlit-craft-ceramic", "kinetic-arcade-coastal",
     ]));
+  });
+
+  it("2b. FastBriefBar and ArtRecipeSwitcher localize cleanly between zh-CN and en-US with English Style suffix parsing", async () => {
+    let locale: WorkbenchLocale = "en-US";
+    const pillContainer = new FakeElement("div");
+    const pill = createFastBriefBar({
+      container: pillContainer as unknown as HTMLElement,
+      placement: "welcome",
+      getLocale: () => locale,
+    });
+
+    const trigger = pillContainer.findAll((n) => n.dataset.artPillTrigger === "true")[0]!;
+    const menu = pillContainer.findAll((n) => n.classList.contains("pm-art-pill-menu"))[0]!;
+    expect(trigger.allText()).toContain("Style: Auto");
+    expect(trigger.title).toContain("Choose art style");
+    expect(menu.getAttribute("aria-label")).toBe("Select art style");
+    const enMenuText = pillContainer.allText();
+    expect(enMenuText).toContain("Auto Match");
+    expect(enMenuText).toContain("Match style to your game idea");
+    expect(enMenuText).toContain("Warm Clay");
+    expect(enMenuText).toContain("Bright Arcade");
+    expect(enMenuText).toContain("Miniature Craft");
+    expect(enMenuText).toContain("Twilight Noir");
+    expect(enMenuText).not.toMatch(/[\u4e00-\u9fff]/u);
+
+    const clayBtn = pillContainer.findAll((n) => n.dataset.briefRecipe === "sunlit-craft-ceramic")[0]!;
+    clayBtn.click();
+    expect(trigger.allText()).toContain("Style: Warm Clay");
+    const decoratedEn = pill.decoratePrompt("Make a harbor boat game");
+    expect(decoratedEn).toBe("Make a harbor boat game; Style: Warm Clay.");
+    expect(readArtRecipePromptPreference(decoratedEn)).toEqual({
+      family: "sunlit-craft-ceramic",
+      brief: "Make a harbor boat game",
+    });
+    expect(resolveArtRecipeForPrompt(decoratedEn).family).toBe("sunlit-craft-ceramic");
+    expect(applyArtRecipePreferenceToPrompt("Make a drift game", "kinetic-arcade-coastal", "en-US")).toBe(
+      "Make a drift game; Style: Bright Arcade.",
+    );
+
+    // Live locale switch en-US -> zh-CN -> en-US updates pill in place without losing selected recipe or DOM identity
+    locale = "zh-CN";
+    pill.refreshLocale();
+    expect(pillContainer.findAll((n) => n.dataset.artPillTrigger === "true")[0]).toBe(trigger);
+    expect(trigger.allText()).toContain("画风：温暖粘土");
+    expect(pillContainer.allText()).toContain("自动匹配");
+    expect(pill.decoratePrompt("做一个赛车游戏")).toBe("做一个赛车游戏；画风：温暖粘土。");
+
+    locale = "en-US";
+    pill.refreshLocale();
+    expect(trigger.allText()).toContain("Style: Warm Clay");
+    pill.dispose();
+
+    // ArtRecipeSwitcher renders localized cards, Original button, Undo/Redo, and status pill in en-US and re-renders on switch
+    const switcherContainer = new FakeElement("section");
+    const projectSnap = makeProjectSnapshot();
+    const baseSnap = makeCreatorSnap();
+    let currentSnap: CreatorSessionSnapshot = {
+      ...baseSnap,
+      documentView: {
+        ...baseSnap.documentView,
+        entities: baseSnap.documentView.entities.map((e) =>
+          e.entityId === "world-art-recipe"
+            ? {
+                ...e,
+                editableProps: [
+                  {
+                    key: "artRecipeId",
+                    label: "Art Style",
+                    group: "material",
+                    type: "string",
+                    options: ["original", ...ART_RECIPE_FAMILY_IDS],
+                    defaultValue: "kinetic-arcade-coastal",
+                    applyPolicy: "live",
+                  },
+                ],
+              }
+            : e,
+        ),
+      },
+    };
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => currentSnap),
+      dispatchEditCommand: vi.fn(),
+      listArtRecipes: vi.fn(async () => ({
+        defaultFamilyId: "sunlit-craft-ceramic" as const,
+        recipes: ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_PRESETS[id]),
+      })),
+      applyArtRecipe: vi.fn(async ({ recipeId }: { recipeId: ArtRecipeFamilyId }) => {
+        const recipe = ART_RECIPE_PRESETS[recipeId];
+        const nextRev = currentSnap.documentRevision + 1;
+        currentSnap = {
+          ...currentSnap,
+          documentRevision: nextRev,
+          dirty: true,
+          canUndo: true,
+          undoCount: 1,
+          documentView: {
+            ...currentSnap.documentView,
+            documentRevision: nextRev,
+            entities: currentSnap.documentView.entities.map((e) =>
+              e.entityId === "world-art-recipe"
+                ? { ...e, props: { ...e.props, artRecipeId: recipeId } }
+                : e,
+            ),
+          },
+        };
+        return {
+          result: {
+            status: "accepted" as const,
+            operationId: "op-art-en-1",
+            normalizedPatch: { artRecipeId: recipeId },
+            impactScope: "object_prop" as const,
+            documentRevision: nextRev,
+            requiresBuild: false,
+            applyPolicy: "live" as const,
+          },
+          snapshot: currentSnap,
+          recipe,
+          runtimeBinding: {} as never,
+          entityId: "world-art-recipe" as const,
+        };
+      }),
+      ackStageRevision: vi.fn(async (req) => ({
+        accepted: true,
+        ack: { ok: true, appliedRevision: req.appliedRevision, appliedProps: {}, applyPolicy: "live" as const },
+        snapshot: currentSnap,
+      })),
+    } as unknown as PressMakeDesktopBridge;
+
+    const stage = {
+      getBridgeMode: () => "connected",
+      bridge: {
+        patchObject: vi.fn(
+          async (
+            _entityId: string,
+            patch: Record<string, string>,
+            opts?: { documentRevision?: number; operationId?: string },
+          ) => ({
+            ok: true,
+            objectId: "world-art-recipe",
+            appliedKeys: ["artRecipeId"],
+            rejectedKeys: [],
+            props: { artRecipeId: patch.artRecipeId! },
+            appliedRevision: opts?.documentRevision ?? 2,
+            applyPolicy: "live" as const,
+            ack: {
+              ok: true,
+              appliedRevision: opts?.documentRevision ?? 2,
+              ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+              entityId: "world-art-recipe",
+              appliedProps: { artRecipeId: patch.artRecipeId! },
+              applyPolicy: "live" as const,
+            },
+          }),
+        ),
+      },
+    } as unknown as SingleStageController;
+
+    const creatorSession = new CreatorSessionClient({
+      desktop,
+      stage,
+      getProjectSnapshot: () => projectSnap,
+    });
+    await creatorSession.syncFromProject(projectSnap);
+
+    const switcher = createArtRecipeSwitcher({
+      container: switcherContainer as unknown as HTMLElement,
+      desktop,
+      creatorSession,
+      stage,
+      getProjectSnapshot: () => projectSnap,
+      getLocale: () => locale,
+    });
+    await switcher.loadCatalog();
+
+    const enSwitcherText = switcherContainer.allText();
+    expect(enSwitcherText).toContain("Style");
+    expect(enSwitcherText).toContain("Warm Clay");
+    expect(enSwitcherText).toContain("Bright Arcade");
+    expect(enSwitcherText).toContain("Miniature Craft");
+    expect(enSwitcherText).toContain("Twilight Noir");
+    expect(enSwitcherText).toContain("Original");
+    expect(enSwitcherText).toContain("Undo");
+    expect(enSwitcherText).toContain("Redo");
+    expect(enSwitcherText).not.toMatch(/[\u4e00-\u9fff]/u);
+
+    const noirCard = switcherContainer.findAll((n) => n.dataset.artRecipeId === "atmospheric-twilight-noir")[0]!;
+    noirCard.click();
+    await vi.waitFor(() => expect(switcherContainer.allText()).toContain("Applied · ⌘Z to undo"));
+
+    locale = "zh-CN";
+    switcher.refreshLocale();
+    const zhSwitcherText = switcherContainer.allText();
+    expect(zhSwitcherText).toContain("画风");
+    expect(zhSwitcherText).toContain("温暖粘土");
+    expect(zhSwitcherText).toContain("原始画风");
+    expect(zhSwitcherText).toContain("撤销");
+    expect(zhSwitcherText).toContain("重做");
+    expect(zhSwitcherText).toContain("已切换 · ⌘Z 可撤销");
+
+    switcher.dispose();
   });
 
   it("3. FeelABPanel runs zero-wall-clock replay from fixed bookmark and adopts variant B via EditCommand", async () => {

@@ -57,6 +57,11 @@ describe("Workbench i18n (zh-CN default / en-US)", () => {
     i18n.setLocale("en-US");
     expect(storage.getItem(I18N_STORAGE_KEY)).toBe("en-US");
     expect(i18n.t("stage.tabGame")).toBe("Play");
+    expect(i18n.t("artRecipe.pillTriggerAuto")).toBe("Style: Auto");
+    expect(i18n.t("artRecipe.pillTriggerSelected", { name: i18n.t("artRecipe.family.sunlit-craft-ceramic.name") })).toBe(
+      "Style: Warm Clay",
+    );
+    expect(i18n.t("artRecipe.switcherOriginal")).toBe("Original");
 
     const reloaded = createWorkbenchI18n({ storage });
     expect(reloaded.getLocale()).toBe("en-US");

@@ -339,6 +339,7 @@ function startWorkbench(): void {
     objectInspector,
     stage,
     getProjectSnapshot: () => projectState.snapshot,
+    getLocale: () => settings.getLocale(),
     getShareRevision: () => exporter.getExportTarget()?.revision || null,
     getEffectiveParamValue: (key, fallback) =>
       creatorSession.getEffectiveParamValue(
@@ -364,6 +365,9 @@ function startWorkbench(): void {
     },
     copyText: (text) => writeClipboardText(text),
     showToast,
+  });
+  settings.subscribeLocale(() => {
+    studioUx.refreshLocale();
   });
   const homeSharedTools = createHomeSharedToolsController(
     {
@@ -1432,6 +1436,7 @@ function startWorkbench(): void {
       studioUx.setActiveDraftOwner("home", "welcome");
       turns.setAttachmentOwner("home");
       settings.applySavedLocale();
+      studioUx.refreshLocale();
       uiMode.refreshLabels();
       if (uiMode.isCreatorMode()) {
         turns.setComposerMode("execute");

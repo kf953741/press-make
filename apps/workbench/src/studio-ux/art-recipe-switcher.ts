@@ -4,10 +4,11 @@ import {
   type ArtRecipe,
   type ArtRecipeFamilyId,
 } from "@pressmake/protocol";
+import { DEFAULT_WORKBENCH_LOCALE, type I18nKey, type WorkbenchLocale } from "../i18n.js";
 import type { CreatorSessionClient } from "../session/creator-session-client.js";
 import type { SingleStageController } from "../stage-controller.js";
 import type { PressMakeDesktopBridge, StudioProjectSnapshot } from "../types.js";
-import { ART_RECIPE_UI_COPY } from "./fast-brief-bar.js";
+import { getArtRecipeUiCopy, translateArtRecipeCopy } from "./fast-brief-bar.js";
 
 export interface ArtRecipeCardMeta {
   readonly id: ArtRecipeFamilyId;
@@ -23,18 +24,22 @@ export interface ArtRecipeSwitcherOptions {
   readonly creatorSession: CreatorSessionClient;
   readonly stage: Pick<SingleStageController, "getBridgeMode">;
   readonly getProjectSnapshot: () => StudioProjectSnapshot | null;
+  readonly getLocale?: () => WorkbenchLocale;
   readonly isStageBindingLive?: () => boolean;
   readonly onApplied?: (recipe: ArtRecipe | null) => void;
   readonly showToast?: (msg: string, durationMs?: number) => void;
 }
 
-export function buildDefaultArtRecipeCards(recipes?: readonly ArtRecipe[]): ArtRecipeCardMeta[] {
+export function buildDefaultArtRecipeCards(
+  recipes?: readonly ArtRecipe[],
+  locale: WorkbenchLocale = DEFAULT_WORKBENCH_LOCALE,
+): ArtRecipeCardMeta[] {
   const list =
     recipes && recipes.length > 0
       ? recipes
       : ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_PRESETS[id]);
   return list.map((recipe) => {
-    const copy = ART_RECIPE_UI_COPY[recipe.family];
+    const copy = getArtRecipeUiCopy(recipe.family, locale);
     return {
       id: recipe.family,
       shortName: copy?.shortName ?? recipe.displayName,
@@ -45,17 +50,36 @@ export function buildDefaultArtRecipeCards(recipes?: readonly ArtRecipe[]): ArtR
   });
 }
 
+type SwitcherStatusState =
+  | { readonly kind: "key"; readonly key: I18nKey }
+  | { readonly kind: "raw"; readonly text: string };
+
 export class ArtRecipeSwitcherPanel {
-  private cards: ArtRecipeCardMeta[] = buildDefaultArtRecipeCards();
+  private rawRecipes: readonly ArtRecipe[] | undefined;
+  private cards: ArtRecipeCardMeta[];
   private activeFamilyId: ArtRecipeFamilyId | null = null;
   private busy = false;
   private request = 0;
-  private statusText = "";
+  private statusState: SwitcherStatusState | null = null;
   private statusRevision: number | undefined;
   private readonly unsubscribe: () => void;
 
   constructor(private readonly opts: ArtRecipeSwitcherOptions) {
+    this.cards = buildDefaultArtRecipeCards(undefined, this.getLocale());
     this.unsubscribe = this.opts.creatorSession.subscribe(() => this.render());
+  }
+
+  private getLocale(): WorkbenchLocale {
+    return this.opts.getLocale?.() ?? DEFAULT_WORKBENCH_LOCALE;
+  }
+
+  private t(key: I18nKey): string {
+    return translateArtRecipeCopy(this.getLocale(), key);
+  }
+
+  refreshLocale(): void {
+    this.cards = buildDefaultArtRecipeCards(this.rawRecipes, this.getLocale());
+    this.render();
   }
 
   async loadCatalog(): Promise<void> {
@@ -66,7 +90,8 @@ export class ArtRecipeSwitcherPanel {
     try {
       const res = await this.opts.desktop.listArtRecipes();
       if (res?.recipes && res.recipes.length > 0) {
-        this.cards = buildDefaultArtRecipeCards(res.recipes);
+        this.rawRecipes = res.recipes;
+        this.cards = buildDefaultArtRecipeCards(res.recipes, this.getLocale());
       }
     } catch {
       // Keep canonical protocol fallback presets
@@ -84,7 +109,7 @@ export class ArtRecipeSwitcherPanel {
     if (!hasProject) {
       root.classList.add("hidden");
       this.activeFamilyId = null;
-      this.statusText = "";
+      this.statusState = null;
       return;
     }
     root.classList.remove("hidden");
@@ -99,7 +124,7 @@ export class ArtRecipeSwitcherPanel {
   reset(): void {
     this.request += 1;
     this.busy = false;
-    this.statusText = "";
+    this.statusState = null;
     this.statusRevision = undefined;
     this.activeFamilyId = null;
   }
@@ -128,13 +153,16 @@ export class ArtRecipeSwitcherPanel {
       if (!current()) return false;
       this.statusRevision = this.opts.creatorSession.getSnapshot()?.documentRevision;
       if (!outcome.ok) {
-        this.statusText = outcome.reason ?? "画风切换未生效";
-        this.opts.showToast?.(this.statusText, 2600);
+        this.statusState = outcome.reason
+          ? { kind: "raw", text: outcome.reason }
+          : { kind: "key", key: "artRecipe.switcherApplyFailed" };
+        this.opts.showToast?.(outcome.reason ?? this.t("artRecipe.switcherApplyFailed"), 2600);
         return false;
       }
-      this.statusText = outcome.stageAck?.ok
-        ? "已切换 · ⌘Z 可撤销"
-        : "已保存 · 等待舞台同步";
+      this.statusState = {
+        kind: "key",
+        key: outcome.stageAck?.ok ? "artRecipe.switcherApplied" : "artRecipe.switcherSavedPending",
+      };
       this.opts.onApplied?.(card.recipe);
       return true;
     } catch (error) {
@@ -163,16 +191,21 @@ export class ArtRecipeSwitcherPanel {
         patch: { artRecipeId: "original" },
         applyPolicy: "live",
         source: "inspector",
-        label: "还原默认画风",
+        label: this.t("artRecipe.switcherRestoreLabel"),
       });
       if (!current()) return false;
       this.statusRevision = this.opts.creatorSession.getSnapshot()?.documentRevision;
       if (!outcome.ok) {
-        this.statusText = outcome.reason ?? "还原默认画风未生效";
-        this.opts.showToast?.(this.statusText, 2600);
+        this.statusState = outcome.reason
+          ? { kind: "raw", text: outcome.reason }
+          : { kind: "key", key: "artRecipe.switcherRestoreFailed" };
+        this.opts.showToast?.(outcome.reason ?? this.t("artRecipe.switcherRestoreFailed"), 2600);
         return false;
       }
-      this.statusText = outcome.stageAck?.ok ? "已还原默认" : "已保存默认";
+      this.statusState = {
+        kind: "key",
+        key: outcome.stageAck?.ok ? "artRecipe.switcherRestored" : "artRecipe.switcherSavedOriginal",
+      };
       this.opts.onApplied?.(null);
       return true;
     } catch (error) {
@@ -188,8 +221,18 @@ export class ArtRecipeSwitcherPanel {
 
   private reportError(error: unknown): void {
     this.statusRevision = this.opts.creatorSession.getSnapshot()?.documentRevision;
-    this.statusText = error instanceof Error ? error.message : "画风切换未生效";
-    this.opts.showToast?.(this.statusText, 2600);
+    if (error instanceof Error && error.message) {
+      this.statusState = { kind: "raw", text: error.message };
+      this.opts.showToast?.(error.message, 2600);
+    } else {
+      this.statusState = { kind: "key", key: "artRecipe.switcherApplyFailed" };
+      this.opts.showToast?.(this.t("artRecipe.switcherApplyFailed"), 2600);
+    }
+  }
+
+  private resolveStatusText(): string {
+    if (!this.statusState) return "";
+    return this.statusState.kind === "key" ? this.t(this.statusState.key) : this.statusState.text;
   }
 
   render(): void {
@@ -220,19 +263,23 @@ export class ArtRecipeSwitcherPanel {
       : null;
     const canSwitch = this.canSwitch();
 
+    const locale = this.getLocale();
     const bar = document.createElement("div");
     bar.className = "pm-art-switcher-bar";
 
     const title = document.createElement("span");
     title.className = "pm-art-switcher-title";
-    title.textContent = "画风";
+    title.textContent = this.t("artRecipe.switcherTitle");
 
     const grid = document.createElement("div");
     grid.className = "pm-art-switcher-grid";
     grid.setAttribute("role", "group");
-    grid.setAttribute("aria-label", "画风实时切换");
+    grid.setAttribute("aria-label", this.t("artRecipe.switcherGroupAria"));
 
     for (const card of this.cards) {
+      const copy = getArtRecipeUiCopy(card.id, locale);
+      const shortName = copy?.shortName ?? card.shortName;
+      const subtitle = copy?.description ?? card.subtitle;
       const isActive = this.activeFamilyId === card.id;
       const btn = document.createElement("button");
       btn.type = "button";
@@ -240,7 +287,7 @@ export class ArtRecipeSwitcherPanel {
       btn.dataset.artRecipeId = card.id;
       btn.setAttribute("aria-pressed", String(isActive));
       btn.disabled = this.busy || !canSwitch;
-      btn.title = `${card.shortName} · ${card.subtitle}`;
+      btn.title = `${shortName} · ${subtitle}`;
 
       const swatches = document.createElement("span");
       swatches.className = "pm-art-swatches";
@@ -256,7 +303,7 @@ export class ArtRecipeSwitcherPanel {
       const meta = document.createElement("span");
       meta.className = "pm-art-card-meta";
       const name = document.createElement("strong");
-      name.textContent = card.shortName;
+      name.textContent = shortName;
       meta.append(name);
 
       btn.append(swatches, meta);
@@ -269,7 +316,8 @@ export class ArtRecipeSwitcherPanel {
     const actions = document.createElement("div");
     actions.className = "pm-art-switcher-actions";
 
-    const currentStatus = this.statusRevision === sessionSnap?.documentRevision ? this.statusText : "";
+    const currentStatus =
+      this.statusRevision === sessionSnap?.documentRevision ? this.resolveStatusText() : "";
     if (currentStatus) {
       const status = document.createElement("span");
       status.className = "pm-art-switcher-status";
@@ -283,8 +331,8 @@ export class ArtRecipeSwitcherPanel {
       resetBtn.type = "button";
       resetBtn.className = "pm-ux-mini-btn";
       resetBtn.dataset.artAction = "reset";
-      resetBtn.textContent = "默认";
-      resetBtn.title = "还原模板默认画风";
+      resetBtn.textContent = this.t("artRecipe.switcherOriginal");
+      resetBtn.title = this.t("artRecipe.switcherOriginalTitle");
       resetBtn.disabled = this.busy || !canSwitch;
       resetBtn.addEventListener("click", () => {
         void this.restoreOriginal();
@@ -296,11 +344,11 @@ export class ArtRecipeSwitcherPanel {
     undoBtn.type = "button";
     undoBtn.className = "pm-ux-mini-btn";
     undoBtn.dataset.artAction = "undo";
-    undoBtn.textContent = "撤销";
-    undoBtn.title = "撤销上一次实时编辑（⌘Z）";
+    undoBtn.textContent = this.t("artRecipe.switcherUndo");
+    undoBtn.title = this.t("artRecipe.switcherUndoTitle");
     undoBtn.disabled = this.busy || !canSwitch || !this.opts.creatorSession.canUndoDraft();
     undoBtn.addEventListener("click", () => {
-      this.statusText = "";
+      this.statusState = null;
       void this.opts.creatorSession.undo();
     });
 
@@ -308,11 +356,11 @@ export class ArtRecipeSwitcherPanel {
     redoBtn.type = "button";
     redoBtn.className = "pm-ux-mini-btn";
     redoBtn.dataset.artAction = "redo";
-    redoBtn.textContent = "重做";
-    redoBtn.title = "重做画风编辑（⌘⇧Z）";
+    redoBtn.textContent = this.t("artRecipe.switcherRedo");
+    redoBtn.title = this.t("artRecipe.switcherRedoTitle");
     redoBtn.disabled = this.busy || !canSwitch || !this.opts.creatorSession.canRedoDraft();
     redoBtn.addEventListener("click", () => {
-      this.statusText = "";
+      this.statusState = null;
       void this.opts.creatorSession.redo();
     });
 
