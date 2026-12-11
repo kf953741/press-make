@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 1,
+  "slots": [
+    {
+      "slotId": "rider-corvus-x",
+      "kind": "model3d",
+      "label": "CORVUS-X · 黑曜鸦影 英雄角色 (100K)",
+      "adoptedHash": "44477d9aa88094b3d8c371d061a6090b02952f32b0c98053f7a5802422654d85",
+      "adoptedPath": "assets/fb/riders/corvus-x/drifter.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "board-corvus-x",
+      "kind": "model3d",
+      "label": "CORVUS-X · 黑曜绯红巨剑 专属载具",
+      "adoptedHash": "1602b8b5d5c5f1cc4a9d4243cc714b08261228ab76146b788538798e5f2b5d44",
+      "adoptedPath": "assets/fb/riders/corvus-x/board.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "rider-oni-zero",
+      "kind": "model3d",
+      "label": "ONI-ZERO · 鬼面浪人 英雄角色 (100K)",
+      "adoptedHash": "110b12014875533dc2ef316436f5877156f767070db0f061365561930113573f",
+      "adoptedPath": "assets/fb/riders/oni-zero/drifter.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "board-oni-zero",
+      "kind": "model3d",
+      "label": "ONI-ZERO · 双叉浮空滑板 专属载具",
+      "adoptedHash": "39960d9abb0424fd2ab18fe2ac31212151a84ff6e545cbb8fc5823fd6a7e1816",
+      "adoptedPath": "assets/fb/riders/oni-zero/board.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "rider-eclipse-00",
+      "kind": "model3d",
+      "label": "ECLIPSE-00 · 星蚀圣骑 英雄角色 (100K)",
+      "adoptedHash": "e72682ca636ef4981082b29814fa299f326b16a932d49ea15214fa96ce2599f4",
+      "adoptedPath": "assets/fb/riders/eclipse-00/drifter.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "board-eclipse-00",
+      "kind": "model3d",
+      "label": "ECLIPSE-00 · 液态金弯月舟 专属载具",
+      "adoptedHash": "6de3fec13be985c42c0cfce12592904c83171ddd1475d84f1ddfbf4be5a26370",
+      "adoptedPath": "assets/fb/riders/eclipse-00/board.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "rider-kitsune-zero",
+      "kind": "model3d",
+      "label": "Kitsune Zero · 霓虹赤狐 英雄角色 (100K)",
+      "adoptedHash": "c67d13b46c476731125c48d53c81db7515177f4c098470a5d3c2699bb5749c35",
+      "adoptedPath": "assets/fb/riders/kitsune-zero/drifter.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "board-kitsune-zero",
+      "kind": "model3d",
+      "label": "Kitsune Zero · 神社御札浮板 专属载具",
+      "adoptedHash": "44e3d3d94f6bd4729a9069ce62643009a0fbd75b31edf9cd6312c919e01fc143",
+      "adoptedPath": "assets/fb/riders/kitsune-zero/board.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "rider-beat-frog",
+      "kind": "model3d",
+      "label": "Beat-Frog · 潮酷音浪蛙 英雄角色 (100K)",
+      "adoptedHash": "cb54365d93f7f6598cf0ef1ff4944fda1022df14b5923f69cf24fca48e032e47",
+      "adoptedPath": "assets/fb/riders/beat-frog/drifter.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "board-beat-frog",
+      "kind": "model3d",
+      "label": "Beat-Frog · 复古霓虹磁带 专属载具",
+      "adoptedHash": "2b3c2a3d7125ae558cdef4911506aa57025706a14b5859916f89a56df63d9e44",
+      "adoptedPath": "assets/fb/riders/beat-frog/board.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "rider-pressmake",
+      "kind": "model3d",
+      "label": "PressMake · 街机黄滑手 英雄角色 (100K)",
+      "adoptedHash": "7c329ba86f329ca8deb62866882d4da324dbf402e8c5a6eb31f075c927d93e87",
+      "adoptedPath": "assets/fb/riders/pressmake/drifter.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "board-pressmake",
+      "kind": "model3d",
+      "label": "PressMake · 街机黄竞速板 专属载具",
+      "adoptedHash": "c39d43d9357755873b093e4049cbcc337224153c435d3d1282baed58db44708e",
+      "adoptedPath": "assets/fb/riders/pressmake/board.glb",
+      "provenance": {
+        "source": "procedural",
+        "license": "pressmake-original",
+        "provider": "Voxa + Blender"
+      }
+    },
+    {
+      "slotId": "alpine-window-cloud-sea",
+      "kind": "background",
+      "label": "高山环窗 · 晨昏云海",
+      "adoptedHash": "3da7068909c1830294c0f183d39f5035df072be8271ddd432eee36f7cf5c9136",
+      "adoptedPath": "assets/fb/realism/alpine-cloud-sea.webp",
+      "provenance": {
+        "source": "generated",
+        "license": "pressmake-original",
+        "provider": "codex-cli"
+      }
+    }
+  ]
+}

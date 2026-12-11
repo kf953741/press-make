@@ -1,0 +1,15 @@
+/* /play: our canvas and UI on top; every piece of the third-party page is hidden with CSS
+   only. Hidden nodes stay mounted, which matters: the scorer is ticked by the .score-root
+   component and their canvas container sizes their camera (docs/game-shell.md section 5). */
+html, body { margin: 0; height: 100%; background: #05070d; overflow: hidden; }
+#fb { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; z-index: 20000; outline: none; touch-action: none; }
+#fb-ui { position: fixed; inset: 0; z-index: 20001; pointer-events: none; }
+
+/* their canvas: kept in the DOM at full size (their camera aspect comes from it), never seen */
+#root .r3f-canvas-container, #root canvas.r3f-canvas { visibility: hidden !important; }
+/* every overlay of theirs */
+#root .score-root, #root .dlg-layer, #root .shop, #root .ia-layer, #root .tt, #root .mm-root, #root .skn,
+#root .mute-button, #root .radio-shell, #root .ckl, #root .ls-root, #boot-globe, #dux,
+#root > :not(:has(.r3f-canvas-container)) { display: none !important; }
+/* anything they portal to <body> later */
+body > :not(#fb):not(#fb-ui):not(#pm-roster-root):not(#fb-touch-pad):not(#game-shell):not(#root):not(script):not(style):not(link) { display: none !important; }

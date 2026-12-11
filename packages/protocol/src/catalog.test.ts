@@ -5,6 +5,7 @@ describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", (
   it("exposes unique skeletons with complete runtime and skill metadata", () => {
     const ids = CANONICAL_TEMPLATE_CATALOG.map((t) => t.skeletonId);
     expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain("alpine-drift");
     expect(ids).toContain("sand-kite-rescue");
     for (const tpl of CANONICAL_TEMPLATE_CATALOG) {
       expect(tpl.runtimePackages.length).toBeGreaterThan(0);
@@ -24,12 +25,12 @@ describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", (
       preferIndependent3DRuntime: true,
     });
     expect(aurora.engineId).toBe("three-3d");
-    expect(aurora.skeletonId).toBe("sand-kite-rescue");
+    expect(aurora.skeletonId).toBe("alpine-drift");
     expect(aurora.archetypeId).toBe("slope-glide-3d");
 
     const ski = routePromptToArchetype("做一款 3D 雪山粉雪滑雪速降动作游戏");
     expect(ski.engineId).toBe("three-3d");
-    expect(ski.skeletonId).toBe("sand-kite-rescue");
+    expect(ski.skeletonId).toBe("alpine-drift");
     expect(ski.archetypeId).toBe("slope-glide-3d");
 
     const river = routePromptToArchetype("划船在河上接小动物送到上游的治愈 3D 游戏");
@@ -51,8 +52,8 @@ describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", (
 
 it("retains engine and dimension intent, selects whole-word cues, and uses the final template metadata", () => {
   expect(routePromptToArchetype("A skill tree").engineId).toBe("phaser-2d");
-  expect(routePromptToArchetype("3D downhill skiing").skeletonId).toBe("sand-kite-rescue");
-  expect(routePromptToArchetype("3D downhill skiing", { preferThreeRuntime: true }).skeletonId).toBe("sand-kite-rescue");
+  expect(routePromptToArchetype("3D downhill skiing").skeletonId).toBe("alpine-drift");
+  expect(routePromptToArchetype("3D downhill skiing", { preferThreeRuntime: true }).skeletonId).toBe("alpine-drift");
   expect(routePromptToArchetype("a 2D downhill skiing game").engineId).toBe("phaser-2d");
   expect(routePromptToArchetype("ski in Godot 3D").skeletonId).toBe("blank");
   expect(routePromptToArchetype("Godot 2D sand rescue").skeletonId).toBe("blank");
@@ -85,7 +86,7 @@ it.each([
   ["A roguelike with a nitro perk and a lighthouse boss", "phaser-2d", "neon-survivor"],
   ["NFS themed pixel-art side scroller", "phaser-2d", "pixel-dash"],
   ["A lighthouse garden with planting and irrigation", "phaser-2d", "cozy-garden"],
-  ["A snowboarding course with an NFS billboard", "three-3d", "sand-kite-rescue"],
+  ["A snowboarding course with an NFS billboard", "three-3d", "alpine-drift"],
   ["Godot4 platformer on rooftops", "godot-4", "lantern-hopper"],
   ["Godot3D snowboarding", "godot-4", "blank"],
   ["Godot4.3 3D floating island", "godot-4", "blank"],

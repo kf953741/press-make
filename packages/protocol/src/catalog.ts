@@ -227,6 +227,31 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
     cameraStyle: "3rd-person river follow",
   },
   {
+    skeletonId: "alpine-drift",
+    engineId: "three-3d",
+    archetypeId: "slope-glide-3d",
+    name: "Alpine Drift",
+    nameZh: "极雪御行",
+    genre: "3D 雪山滑雪动作",
+    aspect: "16:9",
+    tagline: "驾驭六位原创滑手与专属载具，在环形山谷滑过整片草甸、融雪河与粉雪脊",
+    defaultSceneId: "alpine-ridge",
+    coverImage: "./media/tpl-alpine-drift.webp",
+    palette: ["#E8F4FF", "#668631", "#DDA469"],
+    highlights: ["六位原创 3D 滑手与专属载具", "整片草甸、雪脊与沙坡自由走线", "喷气飞跃与空中特技"],
+    starterPromptRecipes: [
+      "加入雪崩追逐与连续跳台空翻加分机制，落地连击越高喷气充能越快",
+      "新增极光夜滑天气模式，让雪面反射角色能量光晕并点亮沿途雪岭灯塔",
+      "加入计时竞速幽灵回放与第 7 位原创机甲滑手，自定义他的专属浮空坐骑与特效",
+    ],
+    runtimePackages: ["three", "@pressmake/three-runtime"],
+    recommendedSkills: ["game-studio", "three-3d-creator", "3d-asset-pipeline", "visual-juice-vfx", "game-playtest-qa"],
+    coreVerbs: ["carve", "ski", "jetpack", "air-trick"],
+    cameraStyle: "3rd-person speed chase",
+    requiresSurfaceTrails: true,
+    requiresAnimatedRig: true,
+  },
+  {
     skeletonId: "sand-kite-rescue",
     engineId: "three-3d",
     archetypeId: "slope-glide-3d",
@@ -438,11 +463,17 @@ const PROMPT_ROUTE_RULES: readonly RouteRule[] = [
     patterns: [
       /风筝.*沙|沙.*风筝|滑沙|冲沙|\bdunes?\b|\bsand\s*surf\b|\bdesert\s+kite\b|\bkite\s+rescue\b/i,
       /独立.*滑沙|\bsandboard\b/i,
-      /滑雪|雪场计时赛|雪山速降|粉雪|单板|速降|雪岭|\bsnowboard(?:ing|s)?\b|\bski(?:ing|s)?\b|\balpine\b|\bdownhill\b/i,
     ],
-    bonusPatterns: [/\b3d\b|立体|牵引|绳索|沙暴|旅人|喷气|\bwebgpu\b/i],
+    bonusPatterns: [/\b3d\b|立体|牵引|绳索|沙暴|旅人/i],
     directorHint:
-      "Build on @pressmake/three-runtime (ProceduralHeightfield + SlopeGlideController + ContactBus + HumanoidPoseController + FollowCamera3C + ContactVfx + LayeredAudio) with bespoke slope-gliding or rescue mechanics.",
+      "Build on @pressmake/three-runtime (ProceduralHeightfield + SlopeGlideController + ContactBus + HumanoidPoseController + FollowCamera3C + ContactVfx + LayeredAudio) with bespoke rescue/objective mechanics.",
+  },
+  {
+    skeletonId: "alpine-drift",
+    patterns: [/滑雪|雪场计时赛|雪山速降|粉雪|单板|速降|雪岭|\bsnowboard(?:ing|s)?\b|\bski(?:ing|s)?\b|\balpine\b|\bdownhill\b/i],
+    bonusPatterns: [/喷气|英雄|切换|\b3d\b|\bwebgpu\b/i],
+    directorHint:
+      "Use Alpine Drift's high-speed carving and jetpack archetype. Keep terrain transitions, tuning sliders, and live telemetry.",
   },
   {
     skeletonId: "reedlight-post",
@@ -789,7 +820,7 @@ export const STUDIO_ENGINE_CATALOG: readonly StudioEngineCatalogItem[] = [
   {
     engineId: "three-3d",
     displayName: "Three.js 3D",
-    tagline: "内置 6 款 3D 可玩模板（霓虹雨夜 / 云端滑翔 / 方块防御 / 苇灯邮航 / 沙海风筝救援 / 玩具仓库夜赛），支持 @pressmake/three-runtime 底座与实时调参",
+    tagline: "内置 7 款 3D 可玩模板（霓虹雨夜 / 云端滑翔 / 方块防御 / 苇灯邮航 / 极雪御行 / 沙海风筝救援 / 玩具仓库夜赛），支持 @pressmake/three-runtime 底座与实时调参",
     defaultSkeletonId: "sand-kite-rescue",
     defaultProjectName: "Sand Kite Rescue",
     blankSkeletonId: "blank",

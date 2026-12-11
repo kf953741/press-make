@@ -68,6 +68,7 @@ const ALLOWED_SKELETONS = new Set<string>([
   "skyward-drift",
   "voxel-arena",
   "reedlight-post",
+  "alpine-drift",
   "sand-kite-rescue",
   "toy-warehouse-night-race",
   "unbound-nightline",
@@ -122,6 +123,7 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "skyward-drift": "sky-archipelago",
   "voxel-arena": "voxel-bastion",
   "reedlight-post": "main",
+  "alpine-drift": "alpine-ridge",
   "sand-kite-rescue": "dune-basin",
   "toy-warehouse-night-race": "main",
   "unbound-nightline": "nightline",
@@ -707,7 +709,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
 
     const warnings: string[] = [];
     const bundleStartedAt = performance.now();
-    const result = await runEsbuildCancellable(
+    const bundle = runEsbuildCancellable(
       {
         absWorkingDir: canonicalStaging,
         entryPoints: [path.join(canonicalStaging, "src/main.ts")],
@@ -735,8 +737,27 @@ export class Three3DEngineAdapter implements EngineAdapter {
       },
       limits,
     );
+    // Both consumers read the same captured source. TypeScript can prepare its
+    // declarations while esbuild is working in its native subprocess.
+    const typecheck = typecheckThreeCandidate({
+      canonicalSourceRoot: canonicalStaging,
+      engineNodeModules: this.engineNodeModules,
+      defaultEngineNodeModules: DEFAULT_ENGINE_NODE_MODULES,
+      canonicalThreeRoot: canonicalThree,
+      canonicalRuntimeRoot,
+      canonicalSdkRoot,
+      allowedRuntimeImports: THREE_RUNTIME_IMPORTS,
+      allowedSdkImports: GAME_SDK_IMPORTS,
+      immutableSourceFiles,
+      limits: { ...limits, timeoutMs: Math.max(0, limits.timeoutMs - (Date.now() - start)) },
+    });
+    const [bundleOutcome, typecheckOutcome] = await Promise.allSettled([
+      bundle.then((result) => ({ result, durationMs: Math.round(performance.now() - bundleStartedAt) })),
+      typecheck,
+    ]);
+    if (bundleOutcome.status === "rejected") throw bundleOutcome.reason;
+    const { result, durationMs: bundleDurationMs } = bundleOutcome.value;
 
-    const bundleDurationMs = Math.round(performance.now() - bundleStartedAt);
     if (result.metafile) {
       const externalInputs = Object.keys(result.metafile.inputs).filter(
         (inputKey) => !inputKey.startsWith("pressmake-immutable-src:"),
@@ -760,18 +781,8 @@ export class Three3DEngineAdapter implements EngineAdapter {
       );
     }
 
-    const typecheckResult = await typecheckThreeCandidate({
-      canonicalSourceRoot: canonicalStaging,
-      engineNodeModules: this.engineNodeModules,
-      defaultEngineNodeModules: DEFAULT_ENGINE_NODE_MODULES,
-      canonicalThreeRoot: canonicalThree,
-      canonicalRuntimeRoot,
-      canonicalSdkRoot,
-      allowedRuntimeImports: THREE_RUNTIME_IMPORTS,
-      allowedSdkImports: GAME_SDK_IMPORTS,
-      immutableSourceFiles,
-      limits: { ...limits, timeoutMs: Math.max(0, limits.timeoutMs - (Date.now() - start)) },
-    });
+    if (typecheckOutcome.status === "rejected") throw typecheckOutcome.reason;
+    const typecheckResult = typecheckOutcome.value;
     if (!typecheckResult.ok) {
       throw new CandidateTypecheckError(typecheckResult.issues);
     }

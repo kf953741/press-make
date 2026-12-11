@@ -3312,7 +3312,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
               ? `${snap.project.name}（Three.js 3D 方块防御模板）已启动！使用 WASD / 方向键驾驶机甲巡防星核、空格释放等离子脉冲，也可拖动下方滑条实时调参。`
               : snap.project.skeletonId === "reedlight-post"
                 ? `${snap.project.name}（苇灯邮航）已启动。按 ↑ 或空格划桨，← / → 转向，↓ 倒划。触屏可用画面下方的按钮。`
-                : snap.project.skeletonId === "toy-warehouse-night-race"
+                : snap.project.skeletonId === "alpine-drift"
+                  ? `${snap.project.name}（极雪御行 · 6 英雄 3D 滑雪模板）已启动！A/D 或左右方向键粉雪切弯、Shift 喷气冲刺、1–6 或 Tab 随时切换 6 位原创英雄与专属载具，拖动下方滑条可实时调参。`
+                  : snap.project.skeletonId === "toy-warehouse-night-race"
                     ? `${snap.project.name}（玩具仓库夜赛）已启动。↑ 油门、↓ 刹车、左右键转向，空格或 Shift 漂移；触屏用画面下方的按键。`
                   : snap.project.skeletonId === "unbound-nightline"
                     ? `${snap.project.name}（霓虹雨夜）已启动。WASD / 方向键驾驶、空格漂移、Shift 使用氮气，1–4 切换镜头。`

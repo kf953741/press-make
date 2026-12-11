@@ -203,6 +203,9 @@ export class StudioWorkerBridge {
     const minimalEnv = buildMinimalChildEnv({
       controlledTempDir: workerTempDir,
     });
+    // Match the store's bounded I/O queue on macOS. Hashing and durable
+    // writes otherwise share the default four libuv threads on this worker.
+    if (process.platform === "darwin") minimalEnv.UV_THREADPOOL_SIZE = "8";
 
     const child = utilityProcess.fork(this.opts.workerEntryPath, [], {
       env: minimalEnv,

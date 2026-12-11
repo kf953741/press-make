@@ -104,15 +104,15 @@ describe("Welcome Remix-First Playable Gallery", () => {
       "harbor-post-pilot",
       "unbound-nightline",
       "toy-warehouse-night-race",
-      "reedlight-post",
+      "alpine-drift",
     ]);
     expect(featured4[0]!.initialPrompt).toBeTruthy();
 
     const defaultAll = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 20 });
-    expect(defaultAll.length).toBe(12);
+    expect(defaultAll.length).toBe(13);
     expect(defaultAll.every((c) => c.engineId !== "godot-4")).toBe(true);
-    expect(countSelectableTemplates(undefined, false)).toBe(12);
-    expect(countSelectableTemplates(undefined, true)).toBe(15);
+    expect(countSelectableTemplates(undefined, false)).toBe(13);
+    expect(countSelectableTemplates(undefined, true)).toBe(16);
     expect(getWelcomeRemixFilterOptions(false).map((o) => o.id)).toEqual(["all", "three-3d", "phaser-2d"]);
     // Home filter strip stays strictly Featured / 3D / 2D even when Godot plugin is enabled (Godot stays in full modal catalog).
     expect(getWelcomeRemixFilterOptions(true).map((o) => o.id)).toEqual(["all", "three-3d", "phaser-2d"]);

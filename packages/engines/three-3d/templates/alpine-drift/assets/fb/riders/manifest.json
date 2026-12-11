@@ -1,0 +1,77 @@
+{
+  "defaultRider": "corvus-x",
+  "riders": [
+    {
+      "id": "corvus-x",
+      "key": "1",
+      "name": "CORVUS-X",
+      "cnName": "黑曜鸦影",
+      "rideIcon": "⚔️",
+      "rideName": "黑曜绯红巨剑",
+      "packName": "机械鸦翼推进器",
+      "accent": "#FF2244",
+      "tris": "100K",
+      "thumb": "/assets/fb/riders/corvus-x/thumb.jpg"
+    },
+    {
+      "id": "oni-zero",
+      "key": "2",
+      "name": "ONI-ZERO",
+      "cnName": "鬼面浪人",
+      "rideIcon": "⚡",
+      "rideName": "双叉浮空滑板",
+      "packName": "赛博雷神鼓环",
+      "accent": "#00F0FF",
+      "tris": "100K",
+      "thumb": "/assets/fb/riders/oni-zero/thumb.jpg"
+    },
+    {
+      "id": "eclipse-00",
+      "key": "3",
+      "name": "ECLIPSE-00",
+      "cnName": "星蚀圣骑",
+      "rideIcon": "🌙",
+      "rideName": "液态金弯月舟",
+      "packName": "同心日蚀光环",
+      "accent": "#FFB430",
+      "tris": "100K",
+      "thumb": "/assets/fb/riders/eclipse-00/thumb.jpg"
+    },
+    {
+      "id": "kitsune-zero",
+      "key": "4",
+      "name": "Kitsune Zero",
+      "cnName": "霓虹赤狐",
+      "rideIcon": "⛩️",
+      "rideName": "神社御札浮板",
+      "packName": "鸟居灯笼喷口",
+      "accent": "#FF2EE6",
+      "tris": "100K",
+      "thumb": "/assets/fb/riders/kitsune-zero/thumb.jpg"
+    },
+    {
+      "id": "beat-frog",
+      "key": "5",
+      "name": "Beat-Frog",
+      "cnName": "潮酷音浪蛙",
+      "rideIcon": "📼",
+      "rideName": "复古霓虹磁带",
+      "packName": "双低音炮音箱",
+      "accent": "#6CE052",
+      "tris": "100K",
+      "thumb": "/assets/fb/riders/beat-frog/thumb.jpg"
+    },
+    {
+      "id": "pressmake",
+      "key": "6",
+      "name": "PressMake",
+      "cnName": "街机黄滑手",
+      "rideIcon": "🏂",
+      "rideName": "街机黄竞速板",
+      "packName": "双罐竞速推进",
+      "accent": "#FFD43B",
+      "tris": "20K",
+      "thumb": "/assets/fb/riders/pressmake/thumb.jpg"
+    }
+  ]
+}
