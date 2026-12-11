@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Gate Rush · 算术军团</title>
+  <title>Gatefront Legion · 星门战团</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="./assets/style.css" />
 </head>
 <body>
   <main id="game-shell" class="game-shell" data-phase="menu">
-    <div id="phaser-root" class="phaser-root" aria-label="Gate Rush 9:16 game canvas"></div>
+    <div id="phaser-root" class="phaser-root" aria-label="Gatefront Legion 9:16 game canvas"></div>
 
     <!-- Subtle atmospheric scrims for crisp frameless legibility (zero boxes!) -->
     <div id="scrim-top" class="gr-scrim-top" data-pm-decorative="true" aria-hidden="true" hidden></div>
@@ -18,11 +18,12 @@
     <!-- Editorial Title Overlay (live obsidian skybridge visible right through center!) -->
     <section id="overlay-menu" class="overlay overlay-menu" aria-label="Start Menu">
       <div class="title-header">
-        <div class="eyebrow">GATE RUSH · SKYBRIDGE</div>
-        <h1 class="game-title">算术军团</h1>
-        <p class="game-lead">滑屏集结瓷甲军团 · 击穿算术门 · 决战黑曜巨神</p>
+        <div id="menu-eyebrow" class="eyebrow">GATEFRONT LEGION · SKYBRIDGE CAMPAIGN</div>
+        <h1 id="menu-title" class="game-title">星门战团</h1>
+        <p id="menu-lead" class="game-lead">滑屏统御瓷甲战团 · 射击养门进化 · 三大战术技能破阵</p>
       </div>
       <div class="title-footer">
+        <div id="stage-selector" class="gr-stage-selector" role="group" aria-label="Campaign Stages"></div>
         <button
           id="btn-start"
           type="button"
@@ -30,7 +31,7 @@
           data-pressmake-start="true"
           data-pm-control="start"
         >出击冲锋</button>
-        <div class="controls-hint">单指滑屏 / A D 变道 · Space 齐射</div>
+        <div id="controls-hint" class="controls-hint">A D / 拖动走位 · 1 2 3 释放战术技能</div>
       </div>
     </section>
 
@@ -47,8 +48,9 @@
           </div>
           <div class="gr-sub-row">
             <span id="hud-score" class="gr-pts">0 PTS</span>
-            <span id="hud-weapon" class="gr-tier" hidden>LV.1</span>
+            <span id="hud-weapon" class="gr-tier">T1</span>
           </div>
+          <div id="hud-upgrades" class="gr-upgrade-strip" aria-label="Active Field Upgrades"></div>
         </div>
 
         <div class="gr-top-icons">
@@ -74,8 +76,8 @@
             type="button"
             class="hud-icon-btn"
             data-pm-action="restart"
-            title="重开 (R)"
-            aria-label="重开"
+            title="重开战役 (R)"
+            aria-label="重开战役"
           >
             <svg class="icon-svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
@@ -85,9 +87,10 @@
         </div>
       </div>
 
-      <!-- Minimal Center Stage Hairline + Obsidian Titan 5px Vitality Bar (120ms delayed white trail!) -->
+      <!-- Frameless Center Stage Header + Boss 5px Vitality Bar (120ms delayed white trail!) -->
       <div class="gr-boss-hud" data-pm-hud="progress">
-        <span id="hud-boss-label" class="gr-boss-label" hidden>OBSIDIAN TITAN</span>
+        <span id="hud-stage" class="gr-stage-label">STAGE 1/3 · 云海前哨</span>
+        <span id="hud-boss-label" class="gr-boss-label" hidden>BRASS SENTINEL</span>
         <div id="hud-boss-track" class="gr-hp-track" hidden>
           <div id="hud-boss-trail" class="gr-hp-trail"></div>
           <div id="hud-boss-fill" class="gr-hp-fill"></div>
@@ -100,13 +103,85 @@
       <div id="hud-toast" class="hud-toast" data-pm-decorative="true" hidden></div>
     </section>
 
-    <!-- 2-Second Diegetic Whisper Gesture Hint (NO ugly arrow buttons!) -->
+    <!-- 2-Second Diegetic Whisper Gesture Hint (Zero D-Pad Buttons!) -->
     <div id="gesture-hint" class="gr-gesture-hint" data-pm-decorative="true" aria-hidden="true" hidden>
       <div class="gr-drag-rail"><div class="gr-drag-dot"></div></div>
-      <span class="gr-drag-text">左右滑动带领军团</span>
+      <span class="gr-drag-text">左右滑动率领战团</span>
     </div>
 
-    <!-- Single Contextual Brass-Amber Overdrive Orb + Invisible One-Thumb Gesture Zone -->
+    <!-- 3 Compact Frosted-Glass Active Tactical Skill Orbs (Desktop + Mobile!) -->
+    <div id="skill-dock" class="gr-skill-dock" aria-label="Tactical Skills" hidden>
+      <button
+        id="skill-volley"
+        type="button"
+        class="gr-skill-orb gr-orb-amber"
+        data-skill="volley"
+        data-pm-action="boost"
+        data-ready="true"
+        data-active="false"
+        title="齐射超载 [1]"
+        aria-label="齐射超载"
+      >
+        <svg class="gr-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
+          <circle class="gr-orb-ring-bg" cx="26" cy="26" r="23" />
+          <circle id="ring-volley" class="gr-orb-ring-fill" cx="26" cy="26" r="23" />
+        </svg>
+        <svg class="gr-orb-icon" width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />
+        </svg>
+        <span id="cd-volley" class="gr-orb-cd" hidden></span>
+        <span class="gr-orb-key" aria-hidden="true">1</span>
+      </button>
+
+      <button
+        id="skill-orbital"
+        type="button"
+        class="gr-skill-orb gr-orb-ice"
+        data-skill="orbital"
+        data-pm-action="orbital"
+        data-ready="true"
+        data-active="false"
+        title="苍穹轰炸 [2]"
+        aria-label="苍穹轰炸"
+      >
+        <svg class="gr-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
+          <circle class="gr-orb-ring-bg" cx="26" cy="26" r="23" />
+          <circle id="ring-orbital" class="gr-orb-ring-fill" cx="26" cy="26" r="23" />
+        </svg>
+        <svg class="gr-orb-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="7" />
+          <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+          <circle cx="12" cy="12" r="2" fill="currentColor" />
+        </svg>
+        <span id="cd-orbital" class="gr-orb-cd" hidden></span>
+        <span class="gr-orb-key" aria-hidden="true">2</span>
+      </button>
+
+      <button
+        id="skill-aegis"
+        type="button"
+        class="gr-skill-orb gr-orb-emerald"
+        data-skill="aegis"
+        data-pm-action="aegis"
+        data-ready="true"
+        data-active="false"
+        title="圣盾冲锋 [3]"
+        aria-label="圣盾冲锋"
+      >
+        <svg class="gr-orb-ring" viewBox="0 0 52 52" aria-hidden="true">
+          <circle class="gr-orb-ring-bg" cx="26" cy="26" r="23" />
+          <circle id="ring-aegis" class="gr-orb-ring-fill" cx="26" cy="26" r="23" />
+        </svg>
+        <svg class="gr-orb-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3 4.5 6.5V12c0 4.6 3.2 8.2 7.5 9.5 4.3-1.3 7.5-4.9 7.5-9.5V6.5L12 3Z" />
+          <path d="m9 12 2 2 4-4" />
+        </svg>
+        <span id="cd-aegis" class="gr-orb-cd" hidden></span>
+        <span class="gr-orb-key" aria-hidden="true">3</span>
+      </button>
+    </div>
+
+    <!-- Mobile-Only Invisible One-Thumb Gesture Zone (Zero Visual Clutter!) -->
     <div id="touch-controls" class="touch-controls" hidden>
       <div
         id="touch-right"
@@ -114,51 +189,46 @@
         data-pm-gesture-zone="one-thumb-drag-steer"
         aria-label="单指滑屏走位区"
       ></div>
-      <button
-        id="touch-boost"
-        type="button"
-        class="gr-ult-orb"
-        data-pm-control="boost"
-        data-pm-action="boost"
-        data-ready="true"
-        aria-label="齐射"
-      >
-        <svg class="gr-ult-ring" viewBox="0 0 58 58" aria-hidden="true">
-          <circle class="gr-ult-ring-bg" cx="29" cy="29" r="26" />
-          <circle id="hud-boost-ring" class="gr-ult-ring-fill" cx="29" cy="29" r="26" />
-        </svg>
-        <svg class="gr-ult-bolt" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />
-        </svg>
-        <span class="gr-ult-label">齐射</span>
-      </button>
     </div>
+
+    <!-- Post-Boss Frosted-Glass Field Upgrade 3-Card Modal -->
+    <section id="overlay-upgrade" class="overlay overlay-center" role="dialog" aria-modal="true" aria-label="Field Upgrade" hidden>
+      <div class="gr-upgrade-sheet">
+        <div id="upgrade-eyebrow" class="eyebrow">STAGE CLEARED · FIELD UPGRADE</div>
+        <h2 id="upgrade-title" class="gr-upgrade-heading">战地强化</h2>
+        <p id="upgrade-subtitle" class="gr-upgrade-sub">选择一项永久强化，立刻奔赴下一战区（支持按键 1 / 2 / 3）</p>
+        <div id="upgrade-cards" class="gr-upgrade-cards"></div>
+      </div>
+    </section>
 
     <!-- Run Summary Modal -->
     <section id="overlay-end" class="overlay overlay-center" role="dialog" aria-modal="true" aria-label="Run Summary" hidden>
       <div class="modal-card">
-        <div id="end-eyebrow" class="eyebrow">TITAN FORTRESS BREACHED</div>
-        <h2 id="end-title">击破黑曜巨神！</h2>
+        <div id="end-eyebrow" class="eyebrow">CITADEL CONQUERED</div>
+        <h2 id="end-title">黑曜王座已攻破！</h2>
         <div class="end-grid">
           <div class="end-tile">
-            <small>总分</small>
+            <small id="end-lbl-score">总战绩</small>
             <strong id="end-stat-score">0</strong>
           </div>
           <div class="end-tile">
-            <small>残存军团</small>
+            <small id="end-lbl-squad">残存战团</small>
             <strong id="end-stat-squad">0</strong>
           </div>
           <div class="end-tile">
-            <small>巅峰军团</small>
+            <small id="end-lbl-peak">巅峰兵力</small>
             <strong id="end-stat-peak">0</strong>
           </div>
           <div class="end-tile">
-            <small>火力等级</small>
-            <strong id="end-stat-weapon">LV.1</strong>
+            <small id="end-lbl-stage">抵达战区</small>
+            <strong id="end-stat-stage">1/3</strong>
           </div>
         </div>
         <p id="end-stats" class="end-stats"></p>
-        <button id="btn-restart" type="button" class="btn-primary" data-pm-action="restart">再来一局</button>
+        <div class="end-actions">
+          <button id="btn-retry-stage" type="button" class="btn-primary" hidden>重战本关（保留构筑）</button>
+          <button id="btn-restart" type="button" class="btn-primary" data-pm-action="restart">重开战役</button>
+        </div>
       </div>
     </section>
   </main>
